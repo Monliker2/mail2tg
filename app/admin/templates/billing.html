@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% block title %}Биллинг · mail2tg{% endblock %}
+{% block content %}
+<h1>Биллинг</h1>
+
+{% if not pg_enabled %}
+<p class="err">⚠️ Platega отключён (PLATEGA_MERCHANT_ID / PLATEGA_SECRET не заданы в .env). Оплаты не работают.</p>
+{% endif %}
+<p class="muted">Публичный URL (webhook): <code>{{ public_url }}</code></p>
+
+<h2>Планы и цены</h2>
+<p class="muted">Цена 0 = план продаётся через бота; цена 0 ₽ = скрыт из /plans. «Бонус» — сколько ₽-кредитов начисляет успешный платёж (1 ₽-кредит = +1 ящик к лимиту).</p>
+<table>
+<tr><th>План</th><th>Ящики</th><th>Цена (₽)</th><th>Бонус (₽)</th><th>Ответы ✉️</th><th>Без одобрения</th><th></th></tr>
+{% for p in plans %}
+<tr>
+  <td>{{ p.name }} (id {{ p.id }})</td>
+  <td>{{ p.max_mailboxes }}</td>
+  <form method="post" action="/admin/billing/plans" class="inline">
+  <input type="hidden" name="plan_id" value="{{ p.id }}">
+  <td><input name="price" value="{{ (p.price_cents // 100) | string if p.price_cents else '' }}" size="6" placeholder="0"></td>
+  <td><input name="grant" value="{{ (p.grant_cents // 100) | string if p.grant_cents else '' }}" size="6" placeholder="0"></td>
+  <td><select name="smtp"><option value="0" {{ 'selected' if not p.smtp_replies }}>выкл</option><option value="1" {{ 'selected' if p.smtp_replies }}>вкл</option></select></td>
+  <td><select name="bypass"><option value="0" {{ 'selected' if not p.approval_bypass }}>нет</option><option value="1" {{ 'selected' if p.approval_bypass }}>да</option></select></td>
+  <td><button class="ghost">Сохранить</button></td>
+  </form>
+</tr>
+{% endfor %}
+</table>
+
+<h2>Кредиты юзера (ручное пополнение/снятие)</h2>
+<form method="post" action="/admin/billing/credit" class="credit-form">
+  <label>tg_id</label>
+  <input name="tg_id" type="number" min="1" size="14" required>
+  <label>Сумма (₽)</label>
+  <input name="amount" type="number" min="1" step="1" size="6" required>
+  <label>Действие</label>
+  <select name="direction">
+    <option value="grant">начислить</option>
+    <option value="revoke">снять</option>
+  </select>
+  <button>Применить</button>
+</form>
+
+<h2>История платежей</h2>
+<table>
+<tr><th>id</th><th>txn</th><th>юзер</th><th>план</th><th>сумма</th><th>статус</th><th>когда</th></tr>
+{% for pay in payments %}
+<tr>
+  <td>{{ pay.id }}</td>
+  <td class="muted">{{ pay.txn_id[:12] }}…</td>
+  <td>{{ pay.tg_id }}</td>
+  <td>{{ pay.plan_id }}</td>
+  <td>{{ pay.amount_cents // 100 }} ₽</td>
+  <td class="{{ 'ok' if pay.status == 'confirmed' else ('err' if pay.status in ('canceled','chargedback') else '') }}">{{ pay.status }}</td>
+  <td class="muted">{{ pay.created_at.strftime('%Y-%m-%d %H:%M') if pay.created_at }}</td>
+</tr>
+{% else %}
+<tr><td colspan="7" class="muted">Платежей ещё не было.</td></tr>
+{% endfor %}
+</table>
+{% endblock %}

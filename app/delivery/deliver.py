@@ -112,6 +112,9 @@ async def deliver_message(
             report.errors.append(f"chat {chat_id}: {e}")
             failures += 1
 
+    # ---- 4b. best-effort archival (powers /reply <id>, /source <id>) ----
+    await _record_if_enabled(mailbox_id, uid, fmt, raw, chat_ids[0] if chat_ids else 0)
+
     # ---- 5. ledger: success only → failures retry next cycle ----
     if failures < len(chat_ids):
         _fail_counts.pop((mailbox_id, mid), None)
@@ -137,6 +140,42 @@ async def deliver_message(
 # ---------------------------------------------------------------------------
 # internals
 # ---------------------------------------------------------------------------
+
+async def _record_if_enabled(
+    mailbox_id: int, uid: int, fmt, raw: bytes, chat_id: int
+) -> None:
+    """Archive the raw .eml + metadata. Never raises (best-effort)."""
+    try:
+        from sqlalchemy import select
+
+        from app.delivery import records
+        from app.imap._syncdb import _factory
+        from app.db.models import Mailbox
+
+        F = _factory()
+        with F() as s:
+            owner = (
+                s.execute(select(Mailbox.user_id).where(Mailbox.id == mailbox_id))
+            ).scalar_one_or_none()
+        if owner is None:
+            return
+        mid = message_id_or_hash(fmt)
+        rid = await records.record_delivery(
+            mailbox_id=mailbox_id,
+            tg_id=owner,
+            message_id=mid,
+            uid=uid,
+            subject=fmt.subject,
+            from_addr=fmt.from_addr,
+            to_addr=fmt.to_addrs,
+            body=fmt.body,
+            raw=raw,
+            chat_id=chat_id,
+        )
+        log.info("archived mb=%s mid=%s → record %s", mailbox_id, mid[:24], rid)
+    except Exception:  # noqa: BLE001 — archival must never break fan-out
+        log.exception("archival step failed mb=%s", mailbox_id)
+
 
 def _route_chat_ids(mailbox_id: int) -> list[int]:
     from sqlalchemy import select
@@ -181,10 +220,11 @@ async def _deliver_one(
     if chunks:
         for c in chunks:
             await text_sender(chat_id, c)
-    elif fmt.html_body:
-        await text_sender(chat_id, "(тело письма — HTML, см. кнопки/вложение)")
     else:
-        await text_sender(chat_id, "(письмо без текста)")
+        if fmt.html_body:
+            await text_sender(chat_id, "(тело письма — HTML, см. кнопки/вложение)")
+        else:
+            await text_sender(chat_id, "(письмо без текста)")
 
     attachments = fmt.attachments
     if attachments:

@@ -43,6 +43,24 @@ class Settings(BaseSettings):
     MESSAGE_CHUNK_CHARS: int = 4000
     IDLE_TIMEOUT_SECONDS: int = 2880
     POLL_INTERVAL_SECONDS: int = 60
+    # Retention: last N delivered messages per user kept for /reply <id> · /source <id>.
+    DELIVERY_RECORDS_PER_USER: int = 200
+
+    # --- Platega billing (optional; leave empty to disable payments) ---
+    PLATEGA_MERCHANT_ID: str = ""
+    PLATEGA_SECRET: str = ""
+    PLATEGA_BASE_URL: str = "https://app.platega.io"
+    # Public HTTPS URL of THIS service (reverse proxy / tunnel). Used as the
+    # callback base for payment webhooks — must be public, valid CA cert.
+    PUBLIC_BASE_URL: str = ""
+
+    # --- Wallet / billing ---
+    WALLET_ENABLED: bool = True
+    # Wallet rate: cents credited per 1 ₽ spent (100 = 1:1, i.e. 1 ₽ = 1 mailbox slot).
+    WALLET_CENTS_PER_RUB: int = 100
+    # Kill-switch for paid SMTP replies (also per-plan via Plan.smtp_replies).
+    SMTP_REPLIES_ENABLED: bool = True
+    RATE_REPLY_PER_HOUR: int = 20
 
     # --- IMAP ---
     IMAP_CONNECT_TIMEOUT: int = 15

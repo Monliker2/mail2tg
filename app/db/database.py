@@ -69,12 +69,13 @@ def get_session_factory() -> async_sessionmaker[AsyncSession]:
 
 
 async def init_db() -> None:
-    """Create all tables (idempotent, create_all)."""
-    # Import models so they register on Base.metadata.
+    """Create all tables (idempotent, create_all) + additive column migrations."""
     import app.db.models  # noqa: F401
+    from app.db.migrate import migrate_additive
 
     async with get_engine().begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await migrate_additive(conn)
 
 
 @asynccontextmanager

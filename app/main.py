@@ -16,6 +16,7 @@ import logging
 import uvicorn
 from aiogram import Bot, Dispatcher
 from aiogram.types import BufferedInputFile
+from fastapi import Request, Response
 from sqlalchemy import select
 
 from app.appctx import App
@@ -26,6 +27,7 @@ from app.bot.bot import (
     make_access_middleware,
 )
 from app.bot.handlers import build_router as build_cmd_router
+from app.bot.handlers_extras import build_extra_router
 from app.config import get_settings
 from app.db.database import get_session_factory, init_db
 from app.db.models import Mailbox
@@ -89,6 +91,7 @@ def create_app():
     from app.admin.application import create_admin_app
 
     app = create_admin_app()
+    _register_payment_routes(app)
     state: dict = {"task": None, "bot": None}
 
     @asynccontextmanager
@@ -109,6 +112,7 @@ def create_app():
                 # Order matters: specific commands before the fallback.
                 dp.include_router(build_start_router())
                 dp.include_router(build_cmd_router())
+                dp.include_router(build_extra_router())
                 dp.include_router(build_fallback_router())
 
                 pool = WorkerPool(_build_delivery(bot))
@@ -149,13 +153,59 @@ def create_app():
             await bot.session.close()
 
     app.router.lifespan_context = lifespan
+    return app
+
+
+# ---- payment endpoints (Platega webhook + success redirect) ----
+
+def _register_payment_routes(app) -> None:
+    @app.post("/pay/webhook")
+    async def pay_webhook(request: Request) -> Response:
+        """Platega webhook: verify X-Secret, apply the status transition.
+
+        Idempotent by design — repeated deliveries of the same transaction
+        converge on the same Payment row (see app.billing.payment).
+        """
+        import json as _json
+
+        s = get_settings()
+        from app.billing import platega as pg
+
+        if not pg.enabled():
+            return Response("payments disabled", status_code=403)
+        secret = (request.headers.get("x-secret") or "").strip()
+        if secret != s.PLATEGA_SECRET:
+            return Response("bad secret", status_code=403)
+        try:
+            body = _json.loads((await request.body()).decode("utf-8") or "{}")
+        except Exception:  # noqa: BLE001
+            return Response("bad json", status_code=400)
+        txn_id = str(body.get("id") or body.get("transactionId") or "")
+        status = str(body.get("status") or "")
+        if not txn_id or not status:
+            return Response("bad payload", status_code=400)
+        from app.billing.payment import apply_webhook
+
+        result = await apply_webhook(txn_id, status, body)
+        log.info("webhook ok txn=%s status=%s → %s", txn_id, status, result)
+        return Response("ok", status_code=200)
+
+    @app.get("/pay/success")
+    async def pay_success() -> Response:
+        from fastapi.responses import HTMLResponse
+
+        return HTMLResponse(
+            "<meta charset='utf-8'>"
+            "<h2>Спасибо за оплату!</h2>"
+            "<p>Зачисление произойдёт в течение минуты.<br>"
+            "Проверь бота: <code>/me</code> — баланс и квота.</p>"
+            "<p><small>Вкладку можно закрыть — бот продолжит работать.</small></p>"
+        )
 
     @app.get("/healthz")
     async def healthz():
         app = runtime.app
         return {"ok": True, "workers": (app.pool.active_ids if app else [])}
-
-    return app
 
 
 def main() -> None:

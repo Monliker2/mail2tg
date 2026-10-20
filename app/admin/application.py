@@ -29,7 +29,7 @@ from app.admin.auth import (
 )
 from app.config import get_settings
 from app.db.database import get_session_factory
-from app.db.models import Delivered, Mailbox, User
+from app.db.models import Delivered, Mailbox, Payment, Plan, User
 
 log = logging.getLogger(__name__)
 
@@ -136,6 +136,74 @@ def create_admin_app() -> FastAPI:  # type: ignore[name-defined]
             recent_err=recent_err,
             recent_logs=recent_logs,
         )
+
+    # ---- billing: plans pricing + wallet credits + payments history ----
+
+    @app.get("/admin/billing", response_class=HTMLResponse)
+    async def billing_page(request: Request) -> Response:
+        if not _admin(request):
+            return RedirectResponse("/admin/login", status_code=302)
+        from app.billing.platega import enabled as pg_enabled
+
+        factory = get_session_factory()
+        async with factory() as session:
+            plans = (
+                await session.execute(select(Plan).order_by(Plan.price_cents))
+            ).scalars().all()
+            payments = (
+                await session.execute(
+                    select(Payment).order_by(Payment.id.desc()).limit(150)
+                )
+            ).scalars().all()
+        s = get_settings()
+        return _page(
+            request,
+            "billing.html",
+            plans=plans,
+            payments=payments,
+            pg_enabled=pg_enabled(),
+            public_url=s.PUBLIC_BASE_URL or "(не задана — webhook не сможет работать!)",
+        )
+
+    @app.post("/admin/billing/plans")
+    async def billing_plans_post(
+        request: Request,
+        plan_id: int = Form(...),
+        price: str = Form(""),
+        grant: str = Form(""),
+        smtp: str = Form(""),
+        bypass: str = Form(""),
+    ) -> Response:
+        if not _admin(request):
+            return RedirectResponse("/admin/login", status_code=302)
+
+        async with get_session_factory()() as session:
+            p = await session.get(Plan, plan_id)
+            if p is not None:
+                p.price_cents = max(0, _money_to_cents(price))
+                p.grant_cents = max(0, _money_to_cents(grant))
+                p.smtp_replies = smtp.lower() in ("1", "true", "on", "yes")
+                p.approval_bypass = bypass.lower() in ("1", "true", "on", "yes")
+                await session.commit()
+        return RedirectResponse("/admin/billing", status_code=302)
+
+    @app.post("/admin/billing/credit")
+    async def billing_credit_post(
+        request: Request,
+        tg_id: int = Form(...),
+        amount: str = Form(""),
+        direction: str = Form("grant"),
+    ) -> Response:
+        if not _admin(request):
+            return RedirectResponse("/admin/login", status_code=302)
+        from app.billing.wallet import grant_credits, revoke_credits
+
+        cents = _money_to_cents(amount)
+        if direction == "revoke":
+            await revoke_credits(tg_id, cents, reason="admin")
+        else:
+            await grant_credits(tg_id, cents, reason="admin")
+        return RedirectResponse("/admin/billing", status_code=302)
 
     # ---- users ----
 
@@ -336,3 +404,15 @@ async def _admin_approve_mb(mid: int) -> tuple[bool, str]:
     from app.bot.handlers import admin_decide
 
     return await admin_decide(mb_id=mid, approve=True)
+
+
+def _money_to_cents(raw: str) -> int:
+    """Parse a ₽ amount from admin input; stored as cents (1 ₽ = 100)."""
+    raw = (raw or "").strip().replace(",", ".")
+    if not raw:
+        return 0
+    try:
+        v = float(raw)
+    except ValueError:
+        return 0
+    return int(max(0.0, v) * 100)
