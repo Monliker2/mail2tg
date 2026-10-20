@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block title %}Ящики · mail2tg{% endblock %}
+{% block content %}
+<h1>Ящики</h1>
+<table>
+<tr><th>#</th><th>Имя</th><th>Юзер</th><th>Хост</th><th>Статус</th><th>UID</th><th>Ошибка</th><th>Действия</th></tr>
+{% for mb in mailboxes %}
+<tr>
+  <td>#{mb.id}</td>
+  <td>{{ esc(mb.name) }}</td>
+  <td>{{ mb.user_id }}</td>
+  <td>{{ esc(mb.host) }}:{{ mb.port }}</td>
+  <td class="{{ 'warn' if mb.status == 'pending' else ('err' if mb.status == 'error' else ('ok' if mb.status == 'active' else '')) }}">{{ mb.status }}</td>
+  <td>{{ mb.last_seen_uid }}</td>
+  <td class="small">{{ esc((mb.last_error or "")[:60]) }}</td>
+  <td class="actions">
+    {% if mb.status == 'pending' %}
+      <form method="post" action="/admin/mailboxes/action">
+        <input type="hidden" name="id" value="{{ mb.id }}">
+        <input type="hidden" name="action" value="approve">
+        <button>✔ Одобрить</button>
+      </form>
+      <form method="post" action="/admin/mailboxes/action">
+        <input type="hidden" name="id" value="{{ mb.id }}">
+        <input type="hidden" name="action" value="reject">
+        <button class="ghost">✘</button>
+      </form>
+    {% endif %}
+    {% if mb.status == 'active' %}
+      <form method="post" action="/admin/mailboxes/action">
+        <input type="hidden" name="id" value="{{ mb.id }}">
+        <input type="hidden" name="action" value="stop">
+        <button class="ghost">⏸ Стоп</button>
+      </form>
+    {% elif mb.status in ('stopped', 'error') %}
+      <form method="post" action="/admin/mailboxes/action">
+        <input type="hidden" name="id" value="{{ mb.id }}">
+        <input type="hidden" name="action" value="start">
+        <button class="ghost">▶ Старт</button>
+      </form>
+    {% endif %}
+    <form method="post" action="/admin/mailboxes/action">
+      <input type="hidden" name="id" value="{{ mb.id }}">
+      <input type="hidden" name="action" value="delete">
+      <button class="danger">Удалить</button>
+    </form>
+  </td>
+</tr>
+{% endfor %}
+</table>
+{% endblock %}

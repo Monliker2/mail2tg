@@ -1,0 +1,17 @@
+.git
+.venv
+__pycache__
+**/__pycache__
+*.pyc
+.pytest_cache
+.ruff_cache
+tests/
+data/
+.env
+.env.example
+Dockerfile
+docker-compose.yml
+DEPLOY.md
+PLAN.md
+README.md
+pytest.ini

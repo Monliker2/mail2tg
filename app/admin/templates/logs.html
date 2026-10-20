@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Логи · mail2tg{% endblock %}
+{% block content %}
+<h1>Доставки (последние 200)</h1>
+<table>
+<tr><th>#</th><th>Ящик</th><th>Чат</th><th>Статус</th><th>Тема</th><th>Размер</th></tr>
+{% for d in logs %}
+<tr>
+<td>{{ d.id }}</td><td>{{ d.mailbox_id }}</td><td>{{ d.chat_id }}</td>
+<td class="{{ 'warn' if d.status == 'skipped_oversize' else ('err' if d.status == 'failed' else 'ok') }}">{{ d.status }}</td>
+<td>{{ esc(d.subject) }}</td><td>{{ (d.size_bytes // 1024) }} KB</td>
+</tr>
+{% endfor %}
+</table>
+{% endblock %}

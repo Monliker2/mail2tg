@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}Обзор · mail2tg{% endblock %}
+{% block content %}
+<h1>Обзор</h1>
+
+<div class="cards">
+  <div class="card"><div class="num">{{ users_total }}</div><div>юзеров</div></div>
+  <div class="card"><div class="num">{{ status_counts.get('active', 0) }}</div><div>активных ящиков</div></div>
+  <div class="card"><div class="num warn">{{ status_counts.get('pending', 0) }}</div><div>ждёт одобрения</div></div>
+  <div class="card"><div class="num err">{{ status_counts.get('error', 0) }}</div><div>с ошибками</div></div>
+</div>
+
+<h2>Воркеры</h2>
+{% if active_workers %}
+  <p>Активны ящики: {{ active_workers | join(", ") }}</p>
+{% else %}
+  <p class="muted">Активных воркеров нет.</p>
+{% endif %}
+
+<h2>Ошибки (последние)</h2>
+{% if recent_err %}
+<table>
+<tr><th>#</th><th>Юзер</th><th>Хост</th><th>Ошибка</th></tr>
+{% for mb in recent_err %}
+<tr><td>{{ mb.id }}</td><td>{{ mb.user_id }}</td><td>{{ esc(mb.host) }}</td><td>{{ esc(mb.last_error or "") }}</td></tr>
+{% endfor %}
+</table>
+{% else %}<p class="muted">Ошибок нет 🎉</p>{% endif %}
+
+<h2>Последние доставки</h2>
+{% if recent_logs %}
+<table>
+<tr><th>#</th><th>Ящик</th><th>Статус</th><th>Тема</th><th>Размер</th></tr>
+{% for d in recent_logs %}
+<tr><td>{{ d.id }}</td><td>{{ d.mailbox_id }}</td><td>{{ d.status }}</td>
+<td>{{ esc(d.subject) }}</td><td>{{ (d.size_bytes // 1024) }} KB</td></tr>
+{% endfor %}
+</table>
+{% else %}<p class="muted">Пока пусто.</p>{% endif %}
+{% endblock %}

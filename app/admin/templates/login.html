@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>mail2tg — админка</title>
+<link rel="stylesheet" href="/admin/static/style.css">
+</head>
+<body>
+<div class="page narrow">
+  <h1>📧 mail2tg</h1>
+  <p class="muted">Вход в панель администратора</p>
+  <form method="post" action="/admin/login">
+    <label>Логин</label>
+    <input name="username" autofocus autocomplete="username" required>
+    <label>Пароль</label>
+    <input name="password" type="password" autocomplete="current-password" required>
+    {% if error %}<p class="err">Неверные данные. Попробуй ещё раз.</p>{% endif %}
+    <button type="submit">Войти</button>
+  </form>
+</div>
+</body>
+</html>

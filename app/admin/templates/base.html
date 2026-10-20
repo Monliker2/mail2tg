@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>{% block title %}mail2tg{% endblock %}</title>
+<link rel="stylesheet" href="/admin/static/style.css">
+</head>
+<body>
+<nav>
+  <a href="/admin/">📊 Обзор</a>
+  <a href="/admin/users">👤 Юзеры</a>
+  <a href="/admin/mailboxes">📬 Ящики</a>
+  <a href="/admin/logs">🧾 Логи</a>
+  <a href="/admin/settings">⚙️ Настройки</a>
+  <form method="post" action="/admin/logout" class="inline">
+    <button class="ghost">Выход ({{ admin }})</button>
+  </form>
+</nav>
+<main>
+{% block content %}{% endblock %}
+</main>
+</body>
+</html>
