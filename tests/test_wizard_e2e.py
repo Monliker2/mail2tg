@@ -9,12 +9,11 @@ from __future__ import annotations
 import asyncio
 import os
 
+from cryptography.fernet import Fernet
 from sqlalchemy import select
 
 from app.bot.state import AddMailbox
 from app.imap import manager as imap_mgr
-
-from cryptography.fernet import Fernet
 
 
 def _fake_message(text: str, tg_id: int) -> object:
@@ -54,9 +53,10 @@ def test_wizard_password_persists_mailbox(tmp_path) -> None:
 
     get_settings.cache_clear()
 
-    import app.bot.handlers as _h
     from aiogram.fsm.context import FSMContext
     from aiogram.fsm.storage.memory import MemoryStorage
+
+    import app.bot.handlers as _h
     from app.db.database import get_session_factory, init_db
     from app.db.models import Mailbox, Route, User
     from app.db.seed import seed_defaults
