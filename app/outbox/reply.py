@@ -7,12 +7,12 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import defaultdict, deque
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from app.config import get_settings
 from app.crypto import decrypt_secret_safe
 from app.db.database import get_session_factory
-from app.db.models import EventLog, Mailbox, User
+from app.db.models import EventLog, Mailbox
 from app.outbox.smtp import (
     SmtpAccount,
     SmtpAuthError,
@@ -35,7 +35,7 @@ class ReplyNotAllowed(Exception):
 
 def _rate_ok(tg_id: int) -> bool:
     limit = get_settings().RATE_REPLY_PER_HOUR
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     win = _reply_windows[tg_id]
     while win and (now - win[0]).total_seconds() > 3600:
         win.popleft()

@@ -7,8 +7,8 @@
 from __future__ import annotations
 
 import logging
-import socket
 import smtplib
+import socket
 from dataclasses import dataclass
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
@@ -79,7 +79,7 @@ def send_reply(
             conn = smtplib.SMTP_SSL(account.host, account.port, timeout=timeout)
         else:
             conn = smtplib.SMTP(account.host, account.port, timeout=timeout)
-    except (socket.gaierror, socket.timeout, socket.error, OSError) as e:
+    except (TimeoutError, socket.gaierror, OSError) as e:
         raise SmtpSendError(f"соединение: {e}") from e
 
     try:
@@ -101,6 +101,6 @@ def send_reply(
     finally:
         try:
             conn.quit()
-        except Exception:  # noqa: BLE001 — best-effort on a dead connection
+        except Exception:  # noqa: BLE001, S110 — best-effort on a dead connection
             pass
     return msg["Message-ID"] or ""

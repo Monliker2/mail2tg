@@ -167,7 +167,7 @@ async def _reply_start(message: Message, rec_id: int, state: FSMContext) -> None
         "Напиши текст ответа (просто текстом, один или несколько сообщений склеим, "
         "последний — и отправлю):"
     )
-    await ReplyText.text.set()
+    await state.set_state(ReplyText.text)
 
 
 def _addr_from_header(from_field: str) -> str:
@@ -335,7 +335,7 @@ async def cmd_mailbox_smtp(message: Message, state: FSMContext, rest: list[str])
             f"📤 Настройка исходящей почты (SMTP) для ящика #{mid}.\n"
             "/cancel — отмена.\n\nШаг 1. SMTP-хост (пример: smtp.yandex.ru):"
         )
-        await AddSmtp.host.set()
+        await state.set_state(AddSmtp.host)
 
 
 async def _plan_allows_smtp_setup(tg_id: int) -> bool:
@@ -359,7 +359,7 @@ async def wiz_smtp_host(message: Message, state: FSMContext) -> None:
         return
     await state.update_data(host=t)
     await message.answer("Шаг 2. Порт (465 SSL / 587 STARTTLS; по умолчанию 587):")
-    await AddSmtp.port.set()
+    await state.set_state(AddSmtp.port)
 
 
 async def wiz_smtp_port(message: Message, state: FSMContext) -> None:
@@ -373,7 +373,7 @@ async def wiz_smtp_port(message: Message, state: FSMContext) -> None:
         port = int(t)
     await state.update_data(port=port)
     await message.answer("Шаг 3. TLS: ssl / starttls / off (по умолчанию starttls)")
-    await AddSmtp.tls.set()
+    await state.set_state(AddSmtp.tls)
 
 
 async def wiz_smtp_tls(message: Message, state: FSMContext) -> None:
@@ -381,7 +381,7 @@ async def wiz_smtp_tls(message: Message, state: FSMContext) -> None:
     tls = t if t in ("ssl", "starttls", "off") else "starttls"
     await state.update_data(tls=tls)
     await message.answer("Шаг 4. Логин (обычно тот же e-mail):")
-    await AddSmtp.login.set()
+    await state.set_state(AddSmtp.login)
 
 
 async def wiz_smtp_login(message: Message, state: FSMContext) -> None:
@@ -391,7 +391,7 @@ async def wiz_smtp_login(message: Message, state: FSMContext) -> None:
         return
     await state.update_data(smtp_user=t)
     await message.answer("Шаг 5. Пароль SMTP (приложение-пароль, если провайдер его требует):")
-    await AddSmtp.password.set()
+    await state.set_state(AddSmtp.password)
 
 
 async def wiz_smtp_password(message: Message, state: FSMContext) -> None:

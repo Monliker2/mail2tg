@@ -48,7 +48,6 @@ def _gc_user(session, tg_id: int, limit: int) -> None:
     ).scalars().all()
     keep = set(rows)
     # delete anything outside the window
-    from sqlalchemy import delete
 
     to_del = (
         session.execute(
@@ -67,7 +66,7 @@ def _gc_user(session, tg_id: int, limit: int) -> None:
 def _try_remove(path: str) -> None:
     try:
         pathlib.Path(path).unlink(missing_ok=True)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001, S110 — best-effort cleanup of a stale file
         pass
 
 
@@ -127,7 +126,7 @@ async def record_delivery(
             rid = rec.id
             await session.commit()
             return rid
-    except Exception:  # noqa: BLE001 — archival is best-effort
+    except Exception:
         log.exception("delivery record store failed mb=%s mid=%s", mailbox_id, message_id)
         return None
 

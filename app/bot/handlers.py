@@ -75,7 +75,7 @@ async def wizard_start(message: Message, state: FSMContext) -> None:
         "/cancel — отмена на любом шаге.\n\n"
         "Шаг 1. IMAP-хост (напр. mail.ex.ru):"
     )
-    await AddMailbox.host.set()
+    await state.set_state(AddMailbox.host)
 
 
 async def wiz_host(message: Message, state: FSMContext) -> None:
@@ -85,7 +85,7 @@ async def wiz_host(message: Message, state: FSMContext) -> None:
         return
     await state.update_data(host=text)
     await message.answer("Шаг 2. Порт (993 SSL / 143 plain; по умолчанию 993):")
-    await AddMailbox.port.set()
+    await state.set_state(AddMailbox.port)
 
 
 async def wiz_port(message: Message, state: FSMContext) -> None:
@@ -99,7 +99,7 @@ async def wiz_port(message: Message, state: FSMContext) -> None:
         port = int(text)
     await state.update_data(port=port)
     await message.answer("Шаг 3. SSL? (да/нет, по умолчанию да)")
-    await AddMailbox.ssl.set()
+    await state.set_state(AddMailbox.ssl)
 
 
 async def wiz_ssl(message: Message, state: FSMContext) -> None:
@@ -107,7 +107,7 @@ async def wiz_ssl(message: Message, state: FSMContext) -> None:
     use_ssl = t not in ("нет", "no", "0", "false", "plain")
     await state.update_data(use_ssl=use_ssl)
     await message.answer("Шаг 4. Логин (обычно e-mail):")
-    await AddMailbox.login.set()
+    await state.set_state(AddMailbox.login)
 
 
 async def wiz_login(message: Message, state: FSMContext) -> None:
@@ -120,7 +120,7 @@ async def wiz_login(message: Message, state: FSMContext) -> None:
         "Шаг 5. Пароль (app-пароль IMAP-провайдера).\n"
         "Хранится зашифрованным, используется только для чтения."
     )
-    await AddMailbox.password.set()
+    await state.set_state(AddMailbox.password)
 
 
 async def wiz_password(message: Message, state: FSMContext) -> None:

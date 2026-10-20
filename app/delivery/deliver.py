@@ -148,9 +148,9 @@ async def _record_if_enabled(
     try:
         from sqlalchemy import select
 
+        from app.db.models import Mailbox
         from app.delivery import records
         from app.imap._syncdb import _factory
-        from app.db.models import Mailbox
 
         F = _factory()
         with F() as s:
@@ -173,7 +173,7 @@ async def _record_if_enabled(
             chat_id=chat_id,
         )
         log.info("archived mb=%s mid=%s → record %s", mailbox_id, mid[:24], rid)
-    except Exception:  # noqa: BLE001 — archival must never break fan-out
+    except Exception:
         log.exception("archival step failed mb=%s", mailbox_id)
 
 
