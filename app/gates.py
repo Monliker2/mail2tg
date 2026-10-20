@@ -133,8 +133,8 @@ async def mailbox_exists_for_user(session, tg_id: int, host: str, imap_user: str
         await session.execute(
             select(Mailbox.id)
             .where(Mailbox.user_id == tg_id)
-            .where(Mailbox.host.lower() == host.lower())
-            .where(Mailbox.imap_user.lower() == imap_user.lower())
+            .where(func.lower(Mailbox.host) == host.lower())
+            .where(func.lower(Mailbox.imap_user) == imap_user.lower())
             .limit(1)
         )
     ).scalar_one_or_none()
