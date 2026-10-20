@@ -1,0 +1,14 @@
+fastapi>=0.110
+uvicorn[standard]>=0.29
+aiogram>=3.13
+aiosqlite>=0.20
+sqlalchemy[asyncio]>=2.0.30
+imapclient>=3.0.0
+html2text>=2024.2.26
+cryptography>=42.0
+pydantic>=2.7
+pydantic-settings>=2.3
+python-dotenv>=1.0
+itsdangerous>=2.2
+jinja2>=3.1
+python-multipart>=0.0.9
