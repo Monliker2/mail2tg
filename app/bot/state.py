@@ -1,10 +1,15 @@
-"""FSM state definitions for the bot wizards."""
+"""FSM states for the mail2tg bot wizards.
+
+Each state has a `stack: list[str]` in the FSM-context data so the bot
+can walk steps backward (`wiz:back`) without re-asking.
+"""
 from __future__ import annotations
 
 from aiogram.fsm.state import State, StatesGroup
 
 
 class AddMailbox(StatesGroup):
+    provider = State()
     host = State()
     port = State()
     ssl = State()
@@ -13,16 +18,12 @@ class AddMailbox(StatesGroup):
 
 
 class AddSmtp(StatesGroup):
-    """Configure outgoing SMTP for an existing mailbox (/mailbox smtp <id>)."""
-
     host = State()
     port = State()
-    tls = State()     # ssl | starttls | plain
+    tls = State()
     login = State()
     password = State()
 
 
 class ReplyText(StatesGroup):
-    """Collecting reply text for a delivered message (`/reply <id>`)."""
-
     text = State()

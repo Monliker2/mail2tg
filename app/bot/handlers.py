@@ -12,7 +12,7 @@ import logging
 from aiogram import Dispatcher
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
-from aiogram.types import Message
+from aiogram.types import CallbackQuery, Message
 from sqlalchemy import func, select
 
 from app import gates
@@ -50,9 +50,13 @@ async def cmd_mailbox(message: Message, state: FSMContext) -> None:
         await mailbox_stop_start(message, parts[1:] if len(parts) > 1 else [], start=False)
     elif sub == "start":
         await mailbox_stop_start(message, parts[1:] if len(parts) > 1 else [], start=True)
+    elif sub == "smtp":
+        from app.bot.handlers_extras import cmd_mailbox_smtp
+
+        await cmd_mailbox_smtp(message, state, parts[1:] if len(parts) > 1 else [])
     else:
         await message.answer(
-            "подкоманды: `add · list · del <id> · stop <id> · start <id>`",
+            "подкоманды: `add · list · del <id> · stop <id> · start <id> · smtp <id>`",
             parse_mode="Markdown",
         )
 
@@ -69,13 +73,94 @@ async def wizard_start(message: Message, state: FSMContext) -> None:
         if not q2.ok:
             await message.answer(f"❌ {q2.reason}")
             return
+    from app.bot.ui import provider_menu_kb
+
     await message.answer(
         "📧 Подключаем IMAP-ящик.\n"
+        "Выбери провайдера — я подскажу, где взять пароль приложения:\n"
         "⚠️ Пароль останется в истории чата — переписывайтесь с ботом в личке.\n"
-        "/cancel — отмена на любом шаге.\n\n"
-        "Шаг 1. IMAP-хост (напр. mail.ex.ru):"
+        "/cancel — отмена на любом шаге.",
+        reply_markup=provider_menu_kb(),
     )
-    await state.set_state(AddMailbox.host)
+    await state.set_state(AddMailbox.provider)
+
+
+async def _safe_msg_answer(message: object, text: str, **kw: object) -> None:
+    """query.message may be InaccessibleMessage on very old updates."""
+    try:
+        await message.answer(text, **kw)  # type: ignore[union-attr]
+    except Exception as e:  # noqa: BLE001
+        log.info("reply to old update failed: %s", e)
+
+
+async def cb_prov(query: CallbackQuery, state: FSMContext) -> None:
+    """Provider-preset menu callbacks: prov:<key> / prov:go:<key> / prov:cancel."""
+    from app.bot.providers import by_key
+    from app.bot.ui import preset_instructions_kb
+
+    data = query.data or ""
+    if data == "prov:cancel":
+        await state.clear()
+        await query.answer("Отмена")
+        await _safe_msg_answer(query.message, "❌ Отменено. /mailbox add — когда будешь готов.")
+        return
+
+    parts = data.split(":")
+    if parts[0] != "prov" or len(parts) < 2:
+        await query.answer()
+        return
+    # forms:  prov:<key>  (first tap: instructions)   |   prov:go:<key>  (confirm)
+    if parts[1] == "go":
+        key = parts[2]
+        confirmed = True
+    else:
+        key = parts[1]
+        confirmed = False
+    prov = by_key(key)
+
+    if confirmed:
+        # user confirmed the instructions — continue the wizard
+        tg = query.from_user.id
+        factory = get_session_factory()
+        async with factory() as session:
+            q = await gates.can_add_mailbox(session, tg)
+        if not q.ok:
+            await state.clear()
+            await query.answer("Нет доступа")
+            await _safe_msg_answer(query.message, f"❌ {q.reason}")
+            return
+        if prov.imap_host:
+            await state.update_data(host=prov.imap_host, port=prov.imap_port, use_ssl=True)
+            await query.answer("Продолжаем")
+            await _safe_msg_answer(
+                query.message,
+                f"✅ Сервер: {prov.imap_host}:{prov.imap_port} (SSL).\n"
+                "Шаг 1. Логин (обычно полный e-mail):",
+            )
+            await state.set_state(AddMailbox.login)
+        else:
+            await state.update_data(host=None, port=993, use_ssl=True)
+            await query.answer("Вручную")
+            await _safe_msg_answer(query.message, "Шаг 1. IMAP-хост (напр. mail.example.com):")
+            await state.set_state(AddMailbox.host)
+        return
+
+    # first tap on a provider: show setup instructions + confirm button
+    tg = query.from_user.id
+    async with get_session_factory()() as session:
+        q = await gates.can_add_mailbox(session, tg)
+    if not q.ok:
+        await state.clear()
+        await query.answer("Нет доступа")
+        return
+    await query.answer("Показываю инструкцию")
+    await _safe_msg_answer(
+        query.message,
+        prov.instructions,
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+        reply_markup=preset_instructions_kb(key),
+    )
 
 
 async def wiz_host(message: Message, state: FSMContext) -> None:
@@ -211,6 +296,8 @@ async def list_mailboxes(message: Message) -> None:
             await message.answer("Ящиков пока нет. /mailbox add")
             return
         limit = await gates.effective_user_limit(session, tg)
+    from app.bot.ui import mailbox_smtp_kb
+
     icons = {"pending": "⏳", "active": "🟢", "error": "🔴", "stopped": "⚪"}
     lines = []
     for r in rows:
@@ -222,6 +309,8 @@ async def list_mailboxes(message: Message) -> None:
         "📬 Мои ящики:\n" + "\n".join(lines) + f"\n\nлимит ящиков: {limit}",
         parse_mode="Markdown",
     )
+    for r in rows:
+        await message.answer(f"#{r.id} — {html.escape(r.name)}", reply_markup=mailbox_smtp_kb(r.id))
 
 
 async def mailbox_del(message: Message, rest: list[str]) -> None:
@@ -511,6 +600,9 @@ def build_router():
     r.message(StateFilter(AddMailbox.ssl))(wiz_ssl)
     r.message(StateFilter(AddMailbox.login))(wiz_login)
     r.message(StateFilter(AddMailbox.password))(wiz_password)
+
+    # provider-preset menu (any state)
+    r.callback_query(lambda c: c.data and c.data.startswith("prov:"))(cb_prov)
 
     # commands (work in any state; while the wizard is active the plain-message
     # FSM route above still wins, and /cancel always exits the state)

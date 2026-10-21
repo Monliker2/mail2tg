@@ -84,7 +84,7 @@ def test_connection(
     )
     client = account.connect(timeout)
     try:
-        client.select_box(account.folder, readonly=True)
+        client.select_folder(account.folder, readonly=True)
     finally:
         _safe_logout(client)
 
@@ -93,7 +93,7 @@ def fetch_new_messages(account: ImapAccount, since_uid: int) -> list[tuple[int, 
     """Fetch full raw messages with UID > since_uid, ascending. Blocking."""
     client = account.connect()
     try:
-        client.select_box(account.folder, readonly=True)
+        client.select_folder(account.folder, readonly=True)
         uid_criteria = f"{since_uid + 1}:*" if since_uid > 0 else "1:*"
         uids = [int(u) for u in client.search("UID", uid_criteria)]
         out: list[tuple[int, bytes]] = []
@@ -115,7 +115,7 @@ def highest_uid(account: ImapAccount) -> int:
     """Return the highest UID in the folder (0 on empty). Blocking."""
     client = account.connect()
     try:
-        client.select_box(account.folder, readonly=True)
+        client.select_folder(account.folder, readonly=True)
         uids = [int(u) for u in client.search("UID", "1:*")]
         return max(uids) if uids else 0
     finally:

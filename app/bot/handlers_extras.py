@@ -335,6 +335,7 @@ async def cmd_mailbox_smtp(message: Message, state: FSMContext, rest: list[str])
             f"📤 Настройка исходящей почты (SMTP) для ящика #{mid}.\n"
             "/cancel — отмена.\n\nШаг 1. SMTP-хост (пример: smtp.yandex.ru):"
         )
+        await state.update_data(mailbox_id=mid)
         await state.set_state(AddSmtp.host)
 
 
@@ -404,17 +405,20 @@ async def wiz_smtp_password(message: Message, state: FSMContext) -> None:
     if len(pw) < 4:
         await message.answer("Слишком короткий — отмена. `/mailbox smtp <id>`")
         return
-    use_ssl = tls == "ssl" or port == 465  # noqa: F841 (kept for parity with future SSL flag)
     starttls = bool(tls == "starttls")
+    # mailbox id captured when the wizard started (cmd_mailbox_smtp / callback
+    # put it into the FSM data). Fallback: single-mailbox user keeps working.
+    mid = data.get("mailbox_id")
     async with get_session_factory()() as s:
-        mid = None
-        # host/port already validated in wizard; find mailbox by user
-        row = (
-            await s.execute(select(Mailbox).where(Mailbox.user_id == message.from_user.id))
-        ).scalars().all()
-        mb = row[0] if row else None
-        if mb is None:
-            await message.answer("Ящик не найден")
+        if mid is not None:
+            mb = await s.get(Mailbox, int(mid))
+        else:
+            rows = (
+                await s.execute(select(Mailbox).where(Mailbox.user_id == message.from_user.id))
+            ).scalars().all()
+            mb = rows[0] if rows else None
+        if mb is None or mb.user_id != message.from_user.id:
+            await message.answer("Ящик не найден или это не твой.")
             return
         mb.smtp_host = host
         mb.smtp_port = port
@@ -422,13 +426,23 @@ async def wiz_smtp_password(message: Message, state: FSMContext) -> None:
         mb.smtp_user = su
         mb.smtp_pass_encrypted = encrypt_secret(pw)
         mb.smtp_from = su
-        mid = mb.id
+        mb_id = mb.id
         await s.commit()
     await message.answer(
-        f"✅ SMTP сохранён для ящика #{mid}.\n"
+        f"✅ SMTP сохранён для ящика #{mb_id}.\n"
         f"host: {host}:{port} · tls: {tls}\n"
         "Теперь /reply — отвечает с этого адреса."
     )
+
+
+async def cb_mailbox_smtp(query: CallbackQuery, state: FSMContext) -> None:
+    """mb:smtp:<mid> — start the SMTP wizard for one mailbox."""
+    mid = int(query.data.split(":", 2)[2])
+    await query.answer("Запускаю SMTP-магию")
+    from app.bot.handlers import _safe_msg_answer
+
+    await _safe_msg_answer(query.message, f"📤 SMTP для ящика #{mid}:")
+    await cmd_mailbox_smtp(query.message, state, [str(mid)])  # type: ignore[arg-type]
 
 
 async def cmd_smtp(message: Message, state: FSMContext) -> None:
@@ -469,6 +483,7 @@ def build_extra_router():
     # callbacks (any state)
     r.callback_query(lambda c: c.data and c.data.startswith("rpl:"))(cb_reply)
     r.callback_query(lambda c: c.data and c.data.startswith("src:"))(cb_source)
+    r.callback_query(lambda c: c.data and c.data.startswith("mb:smtp:"))(cb_mailbox_smtp)
     r.callback_query(lambda c: c.data and c.data.startswith("pay:"))(cb_pay)
     r.callback_query(lambda c: c.data and c.data.startswith("chk:"))(cb_check)
     return r
