@@ -1,73 +1,66 @@
-"""Delivery record store: raw .eml on disk + metadata in SQLite.
+"""Delivery record store: raw bytes in RAM (LRU) + metadata in SQLite.
 
-Enables later /reply <id> and /source <id>. Fail-soft: any error here must
-never break the mail fan-out (it's best-effort archival).
+Enables later inline-reply (swipe-left) and /source <id>. Fail-soft: any error here must
+never break the mail fan-out (it's best-effort).
 
-Layout:   <DB_DIR>/eml/<mailbox_id>/<record_id>.eml
-Retention: per-user cap (settings.EMIL... no — DELIVERY_RECORDS_PER_USER,
-default 200) + global max bytes per mailbox (DELIVERY_RECORDS_MB, default 1000).
+No raw mail is written to disk. Instead:
+  * ``record_delivery`` stores the raw bytes in the bounded RAM LRU
+    (``app.delivery.rawcache``).  ``/source`` reads from that LRU.
+  * The DB row keeps the reply metadata (subject, In-Reply-To, From, To)
+    forever (within the retention window), so inline-reply keeps working even
+    after the raw bytes are evicted from RAM.
+  * Once a record's bytes are LRU-evicted (or after a restart), the raw
+    copy is re-fetched on demand from IMAP by UID using the mailbox's own
+    credentials (``read_eml_fallback``) — while the message still lives in
+    its IMAP folder.  Nothing is written to disk; there is no plaintext
+    mail at rest in the volume.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
-import pathlib
 
 from app.config import get_settings
 from app.db.database import get_session_factory
 from app.db.models import DeliveryRecord
+from app.delivery import rawcache
 
 log = logging.getLogger(__name__)
 
 
-def _eml_dir(mailbox_id: int) -> pathlib.Path:
-    s = get_settings()
-    db_path = pathlib.Path(s.DB_PATH)
-    d = db_path.parent / "eml" / str(mailbox_id)
-    d.mkdir(parents=True, exist_ok=True)
-    return d
-
-
-def _save_eml(mailbox_id: int, record_id: int, raw: bytes) -> str:
-    p = _eml_dir(mailbox_id) / f"{record_id}.eml"
-    p.write_bytes(raw)
-    return str(p)
-
-
-def _gc_user(session, tg_id: int, limit: int) -> None:
+async def _gc_user(session, tg_id: int, limit: int) -> None:
     """Drop the oldest records beyond the per-user cap (metadata only)."""
     from sqlalchemy import select
 
     rows = (
-        session.execute(
-            select(DeliveryRecord.id)
-            .where(DeliveryRecord.tg_id == tg_id)
-            .order_by(DeliveryRecord.id.asc())
-            .limit(limit)
+        (
+            await session.execute(
+                select(DeliveryRecord.id)
+                .where(DeliveryRecord.tg_id == tg_id)
+                .order_by(DeliveryRecord.id.desc())
+                .limit(limit)
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     keep = set(rows)
-    # delete anything outside the window
-
     to_del = (
-        session.execute(
-            select(DeliveryRecord.id).where(DeliveryRecord.tg_id == tg_id)
+        (
+            await session.execute(
+                select(DeliveryRecord.id).where(DeliveryRecord.tg_id == tg_id)
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     for rid in to_del:
         if rid not in keep:
-            rec = session.get(DeliveryRecord, rid)
-            if rec and rec.eml_path:
-                _try_remove(rec.eml_path)
+            rec = await session.get(DeliveryRecord, rid)
             if rec:
-                session.delete(rec)
-
-
-def _try_remove(path: str) -> None:
-    try:
-        pathlib.Path(path).unlink(missing_ok=True)
-    except Exception:  # noqa: BLE001, S110 — best-effort cleanup of a stale file
-        pass
+                rawcache.remove(rec.id)
+                await session.delete(rec)
 
 
 async def record_delivery(
@@ -100,6 +93,7 @@ async def record_delivery(
                 )
             ).scalar_one_or_none()
             if exists:
+                rawcache.put(exists, raw)
                 return exists
 
             rec = DeliveryRecord(
@@ -117,12 +111,13 @@ async def record_delivery(
             )
             session.add(rec)
             await session.flush()
-            rec.eml_path = _save_eml(mailbox_id, rec.id, raw)
-            await session.flush()
+
+            # RAM cache (best-effort; inline-reply never depends on it)
+            rawcache.put(rec.id, raw)
 
             # retention per user
             limit = max(1, s.DELIVERY_RECORDS_PER_USER)
-            _gc_user(session, tg_id, limit)
+            await _gc_user(session, tg_id, limit)
             rid = rec.id
             await session.commit()
             return rid
@@ -136,6 +131,8 @@ async def get_record(ref: int | str, tg_id: int) -> DeliveryRecord | None:
     (matched against message_id for the user's latest matching record)."""
     from sqlalchemy import select
 
+    if isinstance(ref, int):
+        ref = str(ref)
     factory = get_session_factory()
     async with factory() as session:
         if ref.isdigit():
@@ -160,12 +157,56 @@ async def get_record(ref: int | str, tg_id: int) -> DeliveryRecord | None:
 
 
 def read_eml(rec: DeliveryRecord) -> bytes | None:
-    if not rec.eml_path:
+    """Return the raw bytes if still in the RAM LRU, else None.
+
+    ``inline-reply`` is unaffected (it reads the DB row, not the raw
+    bytes).  When the RAM LRU misses (restart, eviction) the async
+    ``read_eml_fallback`` below re-fetches the raw from IMAP by UID using
+    the mailbox's own credentials, so the button keeps working for as
+    long as the message is still in its IMAP folder.
+    """
+    return rawcache.get(rec.id)
+
+
+async def read_eml_fallback(rec: DeliveryRecord) -> bytes | None:
+    """RAM LRU first; on a miss, re-fetch the raw by UID from IMAP.
+
+    Blocking IMAP + DB work runs off the event loop (``to_thread``).
+    Returns None when neither source has the message (it was removed from
+    the server or the folder is not where we stored it).
+    """
+    data = rawcache.get(rec.id)
+    if data:
+        return data
+
+    if rec.uid <= 0:
         return None
+
+    from app.db import database
+    from app.db.models import Mailbox
+    from app.imap import manager as imap_mgr
+
+    factory = database.get_session_factory()
+
+    row = None
+    async with factory() as session:
+        # get_record handed us a row from this same async engine, but its
+        # lazy attributes may be expired now; read the Mailbox in a fresh
+        # async session (never touch lazy state outside the loop).
+        row = await session.get(Mailbox, rec.mailbox_id)
+        if row is None:
+            return None
+        acc = imap_mgr.ImapAccount.from_row(row)
+
     try:
-        p = pathlib.Path(rec.eml_path)
-        if p.is_file():
-            return p.read_bytes()
-    except Exception as e:  # noqa: BLE001
-        log.warning("eml read failed for record %s: %s", rec.id, e)
-    return None
+        data = await asyncio.to_thread(imap_mgr.fetch_raw_by_uid, acc, int(rec.uid))
+    except imap_mgr.ImapAuthError as e:
+        log.warning("raw fetch fallback: IMAP auth failed mb=%s uid=%s: %s", rec.mailbox_id, rec.uid, str(e)[:120])
+        return None
+    except imap_mgr.ImapConnError as e:
+        log.warning("raw fetch fallback: IMAP connection failed mb=%s uid=%s: %s", rec.mailbox_id, rec.uid, str(e)[:120])
+        return None
+    if not data:
+        return None
+    rawcache.put(rec.id, data)  # keep the copy warm for a second press
+    return data

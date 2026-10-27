@@ -1,315 +1,112 @@
-"""Extra user-facing handlers: /reply, /source, /plans, /pay, /mailbox smtp.
+"""Extra user-facing handlers: raw-.eml delivery (button), /mailbox smtp wizard, /help.
 
-Kept in a separate module so the core mailbox wizard stays untouched.
+Reply UX: answering a delivered mail is done ONLY by replying (swipe left) to
+the bot's mail message — see app/bot/inline_reply.py (reads the hidden
+`mail2tg:<record_id>` tag from the QUOTED bot message and sends the SMTP
+reply directly). No /reply command, no «reply» button.
+
+Raw .eml: the ONLY way is the «📄 Исходник» button that ships with each
+delivered letter (see app/delivery/deliver.py).  There is no /source command
+and no «pick from a list» screen anymore — the raw bytes live only in the
+bounded RAM cache (app/delivery/rawcache.py), are NOT written to disk, and
+are **purged from RAM right after the .eml file is sent** (explicit ask —
+the bot keeps no plaintext mail at rest nor in memory longer than needed).
 """
 from __future__ import annotations
 
-import html
 import logging
-from email.utils import getaddresses
 
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
-from aiogram.types import (
-    CallbackQuery,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    Message,
-)
-from sqlalchemy import select
+from aiogram.types import CallbackQuery, Message
 
 from app.bot import runtime
-from app.bot.state import AddSmtp, ReplyText
-from app.config import get_settings
+from app.bot.state import AddSmtp
 from app.crypto import encrypt_secret
 from app.db.database import get_session_factory
-from app.db.models import DeliveryRecord, Mailbox, Plan, User
+from app.db.models import Mailbox, User
+from sqlalchemy import select
 
 log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# shared: recent-records inline list
+# raw .eml delivery (button on the delivered letter)
 # ---------------------------------------------------------------------------
 
 
-async def _recent_records(tg_id: int, limit: int = 5) -> list[DeliveryRecord]:
-    factory = get_session_factory()
-    async with factory() as s:
-        rows = (
-            (
-                await s.execute(
-                    select(DeliveryRecord)
-                    .where(DeliveryRecord.tg_id == tg_id)
-                    .order_by(DeliveryRecord.id.desc())
-                    .limit(limit)
-                )
-            )
-            .scalars()
-            .all()
-        )
-        # load mailbox name for display
-        mbs = {
-            mb.id: mb.name
-            for mb in (
-                await s.execute(select(Mailbox).where(Mailbox.user_id == tg_id)).scalars()
-            ).all()
-        }
-    for r in rows:
-        r._mb_name = mbs.get(r.mailbox_id, f"#{r.mailbox_id}")  # type: ignore[attr-defined]
-    return rows
-
-
-def _records_kb(records: list[DeliveryRecord]) -> InlineKeyboardMarkup:
-    btns: list[list[InlineKeyboardButton]] = []
-    for r in records:
-        date = r.created_at.strftime("%d.%m %H:%M")
-        subj = (r.subject or "(без темы)")[:48]
-        btns.append(
-            [
-                InlineKeyboardButton(text=f"{date} · {subj}", callback_data=f"rpl:{r.id}"),
-            ]
-        )
-    return InlineKeyboardMarkup(inline_keyboard=btns)
-
-
-def _source_kb(records: list[DeliveryRecord]) -> InlineKeyboardMarkup:
-    btns = []
-    for r in records:
-        date = r.created_at.strftime("%d.%m %H:%M")
-        subj = (r.subject or "(без темы)")[:48]
-        btns.append([InlineKeyboardButton(text=f"[{date}] {subj}", callback_data=f"src:{r.id}")])
-    return InlineKeyboardMarkup(inline_keyboard=btns)
-
-
-async def cmd_reply(message: Message, state: FSMContext) -> None:
-    tg = message.from_user.id
-    args = [p for p in (message.text or "").split()[1:] if p != "/reply"]
-    if args and args[0].lstrip("#").isdigit():
-        await _reply_start(message, int(args[0].lstrip("#")), state)
-        return
-    records = await _recent_records(tg)
-    if not records:
-        await message.answer("Писем ещё не было — ответ будет доступен после первого входящего.")
-        return
-    await message.answer("Выбери письмо, на которое отвечаешь:\n(в ответ уходит обычная почта от твоего ящика)", reply_markup=_records_kb(records))
-
-
-async def cmd_source(message: Message) -> None:
-    tg = message.from_user.id
-    args = [p for p in (message.text or "").split()[1:] if p != "/source"]
-    if args and args[0].lstrip("#").isdigit():
-        from app.delivery.records import get_record, read_eml
-
-        rec = await get_record(int(args[0].lstrip("#")), tg)
-        if rec is None:
-            await message.answer("Письмо не найдено.")
-            return
-        data = read_eml(rec)
-        if not data:
-            await message.answer("Исходник (.eml) не сохранился (или файл удалён).")
-            return
-        await _send_eml(message, rec, data)
-        return
-    records = await _recent_records(tg)
-    if not records:
-        await message.answer("Писем ещё не было.")
-        return
-    await message.answer("Исходники писем (.eml) — выбери:", reply_markup=_source_kb(records))
-
-
 async def _send_eml(message: Message, rec, data: bytes) -> None:
-    """Send a raw .eml file via the aiogram bot (shared by /source and callback)."""
-    import io
-
+    """Send the raw .eml file, then purge it from the RAM cache."""
     from aiogram.types import BufferedInputFile
 
     bot = runtime.app.bot if runtime.app is not None else None
     if bot is None:
-        return await message.answer("❌ Бот не инициализирован.")
+        await message.answer("❌ Бот не инициализирован.")
+        return
     name = (rec.subject or "message").replace("/", "_")[:60] + ".eml"
+    sent = False
     try:
         await bot.send_document(
             message.chat.id,
-            document=BufferedInputFile(io.BytesIO(data), filename=name),
+            document=BufferedInputFile(data, filename=name),
         )
+        sent = True
     except Exception as e:  # noqa: BLE001
         log.warning("source send failed: %s", e)
         await message.answer(f"❌ Не удалось отправить файл: {str(e)[:120]}")
+    if sent:
+        # User explicitly asked to remove the raw after delivery.
+        from app.delivery import rawcache
 
-
-# ---------------------------------------------------------------------------
-# /reply flow: pick record → collect text → send
-# ---------------------------------------------------------------------------
-
-
-async def _reply_start(message: Message, rec_id: int, state: FSMContext) -> None:
-    tg = message.from_user.id
-    from app.delivery.records import get_record
-    from app.outbox import reply as outbox
-
-    rec = await get_record(rec_id, tg)
-    if rec is None:
-        await message.answer("Письмо не найдено — оно могло удалиться с диска.")
-        return
-    ok, reason = await outbox.can_reply(tg, rec.mailbox_id)
-    if not ok:
-        await message.answer(f"❌ Отвечать нельзя: {reason}")
-        return
-    to_addr = _addr_from_header(rec.from_addr)
-    if not to_addr:
-        await message.answer("Не разобрался адрес отправителя — ответ некуда посылать.")
-        return
-    await state.update_data(rec_id=rec.id, mailbox_id=rec.mailbox_id, to_addr=to_addr,
-                            ref=rec.message_id, subject=rec.subject)
-    await message.answer(
-        f"✍️ Ответ на: {rec.subject[:80]}\n"
-        f"кому: {to_addr}\n"
-        "Напиши текст ответа (просто текстом, один или несколько сообщений склеим, "
-        "последний — и отправлю):"
-    )
-    await state.set_state(ReplyText.text)
-
-
-def _addr_from_header(from_field: str) -> str:
-    parts = getaddresses([from_field])
-    return parts[0][1].strip() if parts and parts[0][1] else ""
-
-
-async def reply_collect(message: Message, state: FSMContext) -> None:
-    """Any text while ReplyText.text is active → send the reply."""
-    data = await state.get_data()
-    if not data.get("to_addr"):
-        await state.clear()
-        await message.answer("Сессия ответа истекла — /reply снова.")
-        return
-    body = (message.text or message.caption or "").strip()
-    if not body:
-        await message.answer("Пусто. Напиши текст или /cancel.")
-        return
-    await state.clear()
-
-    async with get_session_factory()() as s:
-        rec = await s.get(DeliveryRecord, data["rec_id"])
-        if rec is None:
-            await message.answer("Письмо пропало — /reply")
-            return
-        mb = rec.mailbox_id
-        ref = rec.message_id or ""
-        subj = rec.subject or ""
-    to_addr = data["to_addr"]
-
-    from app.outbox.reply import send_reply_safe
-
-    tg = message.from_user.id
-    ok, text = await send_reply_safe(
-        tg_id=tg, mailbox_id=mb, to_addr=to_addr, body=body,
-        reference_id=ref, in_reply_to=None, subject=subj,
-    )
-    await message.answer(("✅ " if ok else "❌ ") + text)
-
-
-# ---------------------------------------------------------------------------
-# inline callbacks: rpl:* src:* pay:* chk:*
-# ---------------------------------------------------------------------------
-
-
-async def cb_reply(query: CallbackQuery, state: FSMContext) -> None:
-    rec_id = int(query.data.split(":", 1)[1])
-    await query.answer()
-    await _reply_start(query.message, rec_id, state)  # type: ignore[arg-type]
+        rawcache.remove(rec.id)
 
 
 async def cb_source(query: CallbackQuery) -> None:
-    rec_id = int(query.data.split(":", 1)[1])
-    await query.answer()
-    tg = query.from_user.id
-    from app.delivery.records import get_record, read_eml
+    """src:<id> — send the raw .eml once, then purge it from RAM.
 
+    RAM LRU first; on a miss (restart / eviction) ``read_eml_fallback``
+    pulls the raw from IMAP by UID with the mailbox's own credentials,
+    so the button keeps working as long as the message is still in its
+    IMAP folder.  Ownership checked via get_record (tg-scoped).  ACKed
+    immediately, so the button spinner disappears while the IMAP fetch /
+    file upload runs.
+    """
+    from app.delivery.records import get_record, read_eml_fallback
+
+    rec_id = int(query.data.split(":", 1)[1])
+    tg = query.from_user.id
     rec = await get_record(rec_id, tg)
     if rec is None or rec.tg_id != tg:
-        await query.message.answer("Письмо не найдено.")  # type: ignore[union-attr]
+        await query.answer("письмо не найдено")
         return
-    data = read_eml(rec)
+    data = await read_eml_fallback(rec)
     if not data:
-        await query.message.answer("Исходник не сохранился.")  # type: ignore[union-attr]
+        await query.answer(
+            "нет исходника: кэш пуст, а с IMAP не скачалось "
+            "(ящик недоступен или письмо удалено на сервере)"
+        )
         return
+    if query.message is None or not hasattr(query.message, "answer"):
+        return
+    await query.answer("Отправляю…")  # ack immediately; spinner goes away
     await _send_eml(query.message, rec, data)  # type: ignore[arg-type]
 
 
-async def cmd_plans(message: Message) -> None:
-    from app.billing.payment import get_sellable_plans
+async def cb_mailbox_smtp(query: CallbackQuery, state: FSMContext) -> None:
+    """mb:smtp:<mid> — start the SMTP wizard for one mailbox.
 
-    plans = await get_sellable_plans()
-    if not plans:
-        s = get_settings()
-        hint = (
-            "🛒 Платных планов нет, пока что.\n"
-            + ("(оплата выключена: не настроены PLATEGA_* или WALLET_ENABLED=false)"
-               if not s.WALLET_ENABLED else
-               "(включить планы — задать цену в web-админке → «Платежи»)")
-        )
-        await message.answer(hint)
+    NOTE: owns-ship check happens inside cmd_mailbox_smtp against
+    ``query.from_user.id`` (the presser), NOT the message author (which is
+    the bot itself for inline keyboards).
+    """
+    from app.bot.handlers import _safe_msg_answer
+
+    mid = int(query.data.split(":", 2)[2])
+    tg = query.from_user.id
+    await query.answer()
+    if query.message is None or not hasattr(query.message, "answer"):
         return
-    lines = []
-    btns = []
-    for p in plans:
-        price = f"{p.price_cents // 100} ₽"
-        extras = []
-        extras.append(f"{p.max_mailboxes} ящ.")
-        if p.smtp_replies:
-            extras.append("ответы ✉️")
-        if p.approval_bypass:
-            extras.append("без одобрения")
-        lines.append(f"• <b>{html.escape(p.name)}</b> — {', '.join(extras)} — <b>{price}</b>")
-        btns.append([InlineKeyboardButton(
-            text=f"Оплатить «{p.name}» · {price}", callback_data=f"pay:{p.id}"
-        )])
-    await message.answer("💳 Доступные планы:\n" + "\n".join(lines) + "\nПлатёж через Platega (карта/SBP).",
-                         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=btns))
-
-
-async def cb_pay(query: CallbackQuery) -> None:
-    from app.billing.payment import BillingError, create_payment
-
-    plan_id = int(query.data.split(":", 1)[1])
-    await query.answer("Создаю платёж…")
-    try:
-        pay = await create_payment(plan_id, query.from_user.id)
-    except BillingError as e:
-        await query.message.answer(f"❌ {e}")  # type: ignore[union-attr]
-        return
-    except Exception:
-        log.exception("payment create failed")
-        await query.message.answer("❌ Не удалось создать платёж, попробуй позже.")  # type: ignore[union-attr]
-        return
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Я оплатил — проверить", callback_data=f"chk:{pay.txn_id}")],
-    ])
-    await query.message.answer(  # type: ignore[union-attr]
-        "💳 <b>Оплата</b>\n"
-        f"Оплати по ссылке: {pay.url}\n"
-        "После оплаты нажми кнопку ниже — я проверю статус и зачислю доступы.\n"
-        "(webhook зачислит и сам, как только Platega подтвердит)",
-        parse_mode="HTML",
-        reply_markup=kb,
-    )
-
-
-async def cb_check(query: CallbackQuery) -> None:
-    from app.billing.payment import verify_and_check_status
-
-    txn = query.data.split(":", 1)[1]
-    await query.answer("Проверяю…")
-    status, note = await verify_and_check_status(query.from_user.id, txn)
-    if status == "confirmed":
-        from app.billing.wallet import user_effective_limit
-
-        limit = await user_effective_limit(query.from_user.id)
-        await query.message.answer(  # type: ignore[union-attr]
-            f"🎉 {note}\nКвота ящиков теперь: {limit}. Напиши /me — увидишь баланс.",
-        )
-    else:
-        await query.message.answer(note)  # type: ignore[union-attr]
+    await _safe_msg_answer(query.message, f"📤 SMTP для ящика #{mid}:")
+    await cmd_mailbox_smtp_tg(query.message, tg, mid, state)
 
 
 # ---------------------------------------------------------------------------
@@ -317,40 +114,52 @@ async def cb_check(query: CallbackQuery) -> None:
 # ---------------------------------------------------------------------------
 
 
+async def _smtp_setup_allowed(tg_id: int) -> bool:
+    """Outgoing-mail setup is allowed if the global SMTP switch is on and the
+    user is not banned (the reply itself is re-checked at send time)."""
+    from app.db.models import Setting
+
+    async with get_session_factory()() as s:
+        u = await s.get(User, tg_id)
+        if u is None or u.status != "active":
+            return False
+        row = (
+            await s.execute(select(Setting).where(Setting.key == "smtp_replies_enabled"))
+        ).scalar_one_or_none()
+    if row is None:
+        return True  # default-on; inline-reply also re-checks global settings
+    return row.value.strip().lower() in ("1", "true", "yes", "on")
+
+
 async def cmd_mailbox_smtp(message: Message, state: FSMContext, rest: list[str]) -> None:
     if not rest or not rest[0].lstrip("#").isdigit():
-        await message.answer("Формат: `/mailbox smtp <id>` — id из /mailbox list")
+        await message.answer("Формат: `/mailbox smtp <id>` — id видно в «📦 Мои ящики»")
         return
     mid = int(rest[0])
     tg = message.from_user.id
+    await cmd_mailbox_smtp_tg(message, tg, mid, state)
+
+
+async def cmd_mailbox_smtp_tg(message, tg: int, mid: int, state: FSMContext) -> None:
+    """Owner-checked start of the SMTP wizard (message, owner tg, mailbox id)."""
+    if not await _smtp_setup_allowed(tg):
+        await message.answer(
+            "❌ Исходящая почта (ответы) сейчас выключены или аккаунт заблокирован."
+        )
+        return
     async with get_session_factory()() as s:
         mb = await s.get(Mailbox, mid)
         if mb is None or mb.user_id != tg:
             await message.answer("❌ Ящик не найден или не твой.")
             return
-        if not await _plan_allows_smtp_setup(tg):
-            await message.answer("❌ Твой план без прав на настройку исходящей почты (Plan.smtp_replies).")
-            return
-        await message.answer(
-            f"📤 Настройка исходящей почты (SMTP) для ящика #{mid}.\n"
-            "/cancel — отмена.\n\nШаг 1. SMTP-хост (пример: smtp.yandex.ru):"
-        )
-        await state.update_data(mailbox_id=mid)
-        await state.set_state(AddSmtp.host)
-
-
-async def _plan_allows_smtp_setup(tg_id: int) -> bool:
-    s = get_settings()
-    if not s.SMTP_REPLIES_ENABLED:
-        return False
-    async with get_session_factory()() as s2:
-        u = await s2.get(User, tg_id)
-        if u is None or u.status != "active":
-            return False
-        p = await s2.get(Plan, u.plan_id) if u.plan_id else None
-        # SMTP setup is allowed for any active plan — replying is
-        # still gated per-plan at send time (see app.outbox.reply).
-        return p is not None
+    await message.answer(
+        f"📤 Настройка исходящей почты (SMTP) для ящика #{mid}. "
+        "Нужна, чтобы отвечать на письма (reply на письмо).\n"
+        "/cancel — отмена.\n\n"
+        "Шаг 1. SMTP-хост (например smtp.yandex.ru):"
+    )
+    await state.update_data(mailbox_id=mid)
+    await state.set_state(AddSmtp.host)
 
 
 async def wiz_smtp_host(message: Message, state: FSMContext) -> None:
@@ -359,7 +168,7 @@ async def wiz_smtp_host(message: Message, state: FSMContext) -> None:
         await message.answer("Одной строкой хост, напр. `smtp.yandex.ru`")
         return
     await state.update_data(host=t)
-    await message.answer("Шаг 2. Порт (465 SSL / 587 STARTTLS; по умолчанию 587):")
+    await message.answer("Шаг 2. Порт (465 = SSL, 587 = STARTTLS; по умолчанию 587):")
     await state.set_state(AddSmtp.port)
 
 
@@ -391,7 +200,9 @@ async def wiz_smtp_login(message: Message, state: FSMContext) -> None:
         await message.answer("Логин")
         return
     await state.update_data(smtp_user=t)
-    await message.answer("Шаг 5. Пароль SMTP (приложение-пароль, если провайдер его требует):")
+    await message.answer(
+        "Шаг 5. Пароль SMTP (внешний/аппликационный пароль, если провайдер требует):"
+    )
     await state.set_state(AddSmtp.password)
 
 
@@ -406,18 +217,26 @@ async def wiz_smtp_password(message: Message, state: FSMContext) -> None:
         await message.answer("Слишком короткий — отмена. `/mailbox smtp <id>`")
         return
     starttls = bool(tls == "starttls")
-    # mailbox id captured when the wizard started (cmd_mailbox_smtp / callback
-    # put it into the FSM data). Fallback: single-mailbox user keeps working.
+    try:
+        from app.security import mailhost
+
+        mailhost.check_mail_host(host, int(port))
+    except Exception as e:  # noqa: BLE001 — SSRF/allowlist guard
+        await message.answer(f"❌ SMTP не сохранён: {str(e)[:240]}")
+        return
+    # mailbox id captured when the wizard started (cmd_mailbox_smtp_tg /
+    # callback puts it into FSM data). Fallback: single-mailbox user still works.
     mid = data.get("mailbox_id")
+    tg = message.from_user.id
     async with get_session_factory()() as s:
         if mid is not None:
             mb = await s.get(Mailbox, int(mid))
         else:
             rows = (
-                await s.execute(select(Mailbox).where(Mailbox.user_id == message.from_user.id))
-            ).scalars().all()
+                await s.execute(select(Mailbox).where(Mailbox.user_id == tg)).scalars()
+            ).all()
             mb = rows[0] if rows else None
-        if mb is None or mb.user_id != message.from_user.id:
+        if mb is None or mb.user_id != tg:
             await message.answer("Ящик не найден или это не твой.")
             return
         mb.smtp_host = host
@@ -431,28 +250,55 @@ async def wiz_smtp_password(message: Message, state: FSMContext) -> None:
     await message.answer(
         f"✅ SMTP сохранён для ящика #{mb_id}.\n"
         f"host: {host}:{port} · tls: {tls}\n"
-        "Теперь /reply — отвечает с этого адреса."
+        "Теперь ответы (reply на письмо) уходят с этого адреса."
     )
 
 
-async def cb_mailbox_smtp(query: CallbackQuery, state: FSMContext) -> None:
-    """mb:smtp:<mid> — start the SMTP wizard for one mailbox."""
-    mid = int(query.data.split(":", 2)[2])
-    await query.answer("Запускаю SMTP-магию")
-    from app.bot.handlers import _safe_msg_answer
-
-    await _safe_msg_answer(query.message, f"📤 SMTP для ящика #{mid}:")
-    await cmd_mailbox_smtp(query.message, state, [str(mid)])  # type: ignore[arg-type]
-
-
 async def cmd_smtp(message: Message, state: FSMContext) -> None:
+    """Legacy one-word form of /mailbox smtp — same wizard."""
     args = [p for p in (message.text or "").split()[1:] if p != "/smtp"]
     await cmd_mailbox_smtp(message, state, args)
 
 
 # ---------------------------------------------------------------------------
-# /plans · /pay shortcut (no callback needed)
+# main menu + /help instruction
 # ---------------------------------------------------------------------------
+
+
+def main_menu_kb():
+    """The persistent bottom menu (delegate to ui.reply_menu_kb — single source)."""
+    from app.bot.ui import reply_menu_kb
+
+    return reply_menu_kb()
+
+
+def help_text() -> str:
+    return (
+        "📖 <b>Как пользоваться ботом</b>\n\n"
+        "<b>1. Подключить почту</b>\n"
+        "Нажми «➕ Подключить почту» и пройди мастер (Yandex / Mail.ru / Gmail / "
+        "свой сервер) — подскажу, где взять пароль приложения. Старые письма "
+        "не пересылаю, только новые от момента подключения.\n\n"
+        "<b>2. Ответить на письмо — свайп влево (reply)</b>\n"
+        "Один раз настрой исходящую почту: «📦 Мои ящики» → на карточке «📤 SMTP» "
+        "(или /mailbox smtp &lt;id&gt;). После этого просто ответь на любое моё письмо "
+        "(свайп влево) — текст улетит на почту с <i>твоего</i> адреса. Письма до "
+        "обновления бота (без внутренней метки) на reply не отвечаются.\n\n"
+        "<b>3. Исходники (.eml)</b>\n"
+        "Кнопка «📄 Исходник» прямо под письмом — отдаёт файл .eml, который "
+        "можно открыть в Thunderbird/Outlook или приложить к письму. "
+        "После отправки файл удаляется из памяти бота.\n\n"
+        "<b>4. Маршруты</b>\n"
+        "/route add &lt;id&gt; — принимать письма ящика в этот чат.\n"
+        "/route list — куда сейчас уходят письма.\n\n"
+        "<b>5. Лимиты</b>\n"
+        "«👤 Мой лимит» — сколько ящиков у тебя и каков предел. "
+        "Не хватает — попроси администратора поднять.\n\n"
+        "<b>Полезное</b>\n"
+        "• /cancel — отменить любой мастер\n"
+        "• /me — твой статус\n"
+        "• /mailbox — управление ящиками"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -465,8 +311,6 @@ def build_extra_router():
 
     r = Router(name="mail2tg-extras")
 
-    # stateful text first (reply text collector)
-    r.message(StateFilter(ReplyText.text))(reply_collect)
     # SMTP wizard
     r.message(StateFilter(AddSmtp.host))(wiz_smtp_host)
     r.message(StateFilter(AddSmtp.port))(wiz_smtp_port)
@@ -475,15 +319,35 @@ def build_extra_router():
     r.message(StateFilter(AddSmtp.password))(wiz_smtp_password)
 
     # commands
-    r.message(Command("reply"), StateFilter(None))(cmd_reply)
-    r.message(Command("source"), StateFilter(None))(cmd_source)
-    r.message(Command("plans"), StateFilter(None))(cmd_plans)
     r.message(Command("smtp"), StateFilter(None))(cmd_smtp)
 
-    # callbacks (any state)
-    r.callback_query(lambda c: c.data and c.data.startswith("rpl:"))(cb_reply)
+    # main-menu inline-keyboard entry (used by /mailbox legacy screen)
+    async def _menu_cb(query: CallbackQuery, state: FSMContext) -> None:
+        from app.bot import handlers as core  # local import: core imports extras too
+
+        await query.answer()
+        kind = (query.data or "").split(":", 1)[-1]
+        msg = query.message
+        if msg is None or not hasattr(msg, "answer"):
+            return
+        if kind == "add":
+            await core.wizard_start(msg, state, owner_tg=query.from_user.id)
+        elif kind == "list":
+            await core.list_mailboxes(msg, owner_tg=query.from_user.id)
+        elif kind == "routes":
+            from app.bot.menu import routes_screen
+
+            await routes_screen(msg, owner_tg=query.from_user.id)
+        elif kind == "help":
+            from app.bot.ui import reply_menu_kb
+
+            await msg.answer(help_text(), parse_mode="HTML", reply_markup=reply_menu_kb())
+        elif kind == "me":
+            await core.cmd_me(msg)
+
+    r.callback_query(lambda c: c.data and c.data.startswith("menu:"))(_menu_cb)
+
+    # record callbacks (any state)
     r.callback_query(lambda c: c.data and c.data.startswith("src:"))(cb_source)
     r.callback_query(lambda c: c.data and c.data.startswith("mb:smtp:"))(cb_mailbox_smtp)
-    r.callback_query(lambda c: c.data and c.data.startswith("pay:"))(cb_pay)
-    r.callback_query(lambda c: c.data and c.data.startswith("chk:"))(cb_check)
     return r

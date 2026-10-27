@@ -89,26 +89,186 @@ def test_connection(
         _safe_logout(client)
 
 
-def fetch_new_messages(account: ImapAccount, since_uid: int) -> list[tuple[int, bytes]]:
-    """Fetch full raw messages with UID > since_uid, ascending. Blocking."""
+def highest_uid_for(
+    host: str, port: int, use_ssl: bool, user: str, password: str,
+    folder: str = "INBOX", timeout: int | None = None,
+) -> int:
+    """Highest UID in *folder* (0 on empty/missing). Used to watermark
+    onboarding so only NEW mail is delivered, not the whole backlog.
+    Raises Imap*Error on auth/transport failure."""
+    account = ImapAccount(
+        id=0, folder=folder, host=host, port=port,
+        use_ssl=use_ssl, user=user, password=password,
+    )
+    return highest_uid(account)
+
+
+@dataclass
+class FetchItem:
+    """One fetched message.
+
+    ``raw`` is the full message bytes — *except* when ``oversize`` is True,
+    in which case it holds ONLY the small header block (enough to build a
+    "too big, skipped" notice) and ``size`` is the real RFC822.SIZE.  This is
+    the OOM guard: a body larger than the cap is never loaded into memory.
+    """
+
+    uid: int
+    raw: bytes
+    oversize: bool
+    size: int
+
+
+def _envelope_headers(account: ImapAccount, uid: str) -> bytes:
+    """Fetch a tiny header slice (Subject/From/Date/Message-ID) for a notice.
+
+    Never raises; returns b"" on any failure.
+    """
     client = account.connect()
     try:
         client.select_folder(account.folder, readonly=True)
+        res = client.fetch(str(uid), ["BODY.PEEK[HEADER.FIELDS (Subject From Date Message-ID)]"])
+        item = res.get(int(uid)) or res.get(str(uid)) or {}
+        for key in (
+            b"BODY[HEADER.FIELDS (Subject From Date Message-ID)]",
+            "BODY[HEADER.FIELDS (Subject From Date Message-ID)]",
+            b"BODY.PEEK[HEADER.FIELDS (Subject From Date Message-ID)]",
+            "BODY.PEEK[HEADER.FIELDS (Subject From Date Message-ID)]",
+        ):
+            if key in item and isinstance(item[key], bytes) and item[key]:
+                return item[key]
+        return b""
+    except Exception:  # noqa: BLE001 — a failed header read is not fatal
+        log.warning("envelope header fetch failed for uid %s", uid)
+        return b""
+    finally:
+        _safe_logout(client)
+
+
+def fetch_new_messages(
+    account: ImapAccount, since_uid: int
+) -> list[FetchItem]:
+    """Fetch new messages (UID > since_uid, ascending) — size-guarded.
+
+    OOM guard: before loading each body we read its RFC822.SIZE. Bodies larger
+    than ``min(MAX_MAIL_BYTE_CAP, ATTACHMENT_MAX_BYTES)`` come back as
+    ``oversize`` items carrying only a small header (never the full bytes) —
+    anything above the attachment limit would be rejected downstream anyway.
+    Batch size is capped by
+    ``MAX_BATCH_BYTES`` and ``MAX_BATCH_MESSAGES`` so a backlog can't pile N
+    large bodies into RAM in one cycle; the remainder waits for the next cycle.
+    """
+    s = get_settings()
+    # Effective load cap: anything above the Telegram attachment limit will be
+    # rejected by the oversize guard anyway, so there is no reason to load it
+    # into memory.  Use the smaller of the hard OOM cap and the attachment
+    # limit — bodies bigger than the attachment limit come back as `oversize`.
+    load_cap = min(s.MAX_MAIL_BYTE_CAP, s.ATTACHMENT_MAX_BYTES)
+    batch_bytes = s.MAX_BATCH_BYTES
+    batch_msgs = s.MAX_BATCH_MESSAGES
+
+    client = account.connect()
+    try:
+        client.select_folder(account.folder, readonly=True)
+        client.use_uid = True
         uid_criteria = f"{since_uid + 1}:*" if since_uid > 0 else "1:*"
-        uids = [int(u) for u in client.search("UID", uid_criteria)]
-        out: list[tuple[int, bytes]] = []
-        for uid in sorted(set(uids)):
-            typ, data = client.fetch(str(uid), ["BODY.PEEK[]"])
-            if typ != "OK":
+        uids = sorted({int(u) for u in client.search(["UID", uid_criteria])})
+
+        out: list[FetchItem] = []
+        running = 0
+        for uid in uids:
+            # Hard cap on messages read this cycle (backlog safety).
+            if len(out) >= batch_msgs:
+                break
+
+            # RFC822.SIZE is cheap — never touch the full body yet.
+            size = _uid_size(client, str(uid))
+            if size and size > load_cap:
+                # Over the effective cap → never load; keep only a small header
+                # for the "skipped, too big" notice. The delivery path records
+                # it as skipped_oversize (settled) so the watermark advances.
+                out.append(
+                    FetchItem(uid=uid, raw=_envelope_headers(account, str(uid)),
+                              oversize=True, size=size)
+                )
                 continue
-            key = f"{uid} (UID)" if f"{uid} (UID)" in data else f"{uid}"
-            parts = data.get(key) or data.get(str(uid)) or []
-            raw = parts[0] if parts else b""
+
+            # Batch byte budget: a body that won't fit is deferred to the next
+            # cycle (we stop here so the watermark holds until it settles).
+            # oversize items above don't count against the budget (they're tiny).
+            if size and size > (batch_bytes - running):
+                if out:                    # would bust the budget & we have others
+                    break                   # …stop; retry next cycle
+                # Otherwise it's the first item and fits within the load cap;
+                # allow it to occupy the (whole) budget by itself.
+                if size > batch_bytes:
+                    out.append(
+                        FetchItem(uid=uid, raw=_envelope_headers(account, str(uid)),
+                                  oversize=True, size=size)
+                    )
+                    break
+
+            res = client.fetch(str(uid), ["BODY.PEEK[]"])
+            item = res.get(uid) or res.get(str(uid)) or {}
+            raw = (
+                item.get(b"BODY[]")
+                or item.get("BODY[]")
+                or item.get(b"BODY.PEEK[]")
+                or item.get("BODY.PEEK[]")
+                or b""
+            )
+            if isinstance(raw, (list, tuple)):
+                raw = raw[0] if raw else b""
             if raw:
-                out.append((uid, raw))
+                if len(raw) > load_cap:  # defensive: should not happen (size pre-checked)
+                    out.append(FetchItem(uid=uid, raw=b"", oversize=True, size=len(raw)))
+                else:
+                    out.append(FetchItem(uid=uid, raw=raw, oversize=False, size=len(raw)))
+                    running += len(raw)
         return out
     finally:
         _safe_logout(client)
+
+
+def fetch_raw_by_uid(account: ImapAccount, uid: int) -> bytes:
+    """Fetch the FULL raw RFC822 message for one UID (body-peek, no flag
+    changes). Blocking — call via an executor from async code.
+
+    Returns b"" when the message is not in the folder (deleted on the
+    server, or it was in another folder). Raises Imap*Error on
+    auth/transport failures.
+    """
+    if uid <= 0:
+        return b""
+    client = account.connect()
+    try:
+        client.select_folder(account.folder, readonly=True)
+        client.use_uid = True
+        res = client.fetch(str(uid), ["BODY.PEEK[]"])
+        item = res.get(uid) or res.get(str(uid)) or {}
+        raw = (
+            item.get(b"BODY[]")
+            or item.get("BODY[]")
+            or item.get(b"BODY.PEEK[]")
+            or item.get("BODY.PEEK[]")
+            or b""
+        )
+        if isinstance(raw, (list, tuple)):
+            raw = raw[0] if raw else b""
+        return raw or b""
+    finally:
+        _safe_logout(client)
+
+
+def _uid_size(client, uid: str) -> int:
+    """RFC822.SIZE for one uid (0 if the server doesn't provide it)."""
+    try:
+        res = client.fetch(uid, ["RFC822.SIZE"])
+        item = res.get(int(uid)) or res.get(uid) or {}
+        val = item.get(b"RFC822.SIZE") or item.get("RFC822.SIZE")
+        return int(val) if val is not None else 0
+    except Exception:  # noqa: BLE001 — size unavailable
+        return 0
 
 
 def highest_uid(account: ImapAccount) -> int:
@@ -116,7 +276,7 @@ def highest_uid(account: ImapAccount) -> int:
     client = account.connect()
     try:
         client.select_folder(account.folder, readonly=True)
-        uids = [int(u) for u in client.search("UID", "1:*")]
+        uids = [int(u) for u in client.search(["UID", "1:*"])]
         return max(uids) if uids else 0
     finally:
         _safe_logout(client)
