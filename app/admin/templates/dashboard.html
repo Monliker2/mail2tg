@@ -11,11 +11,41 @@
 </div>
 
 <h2>Воркеры</h2>
-{% if active_workers %}
-  <p>Активны ящики: {{ active_workers | join(", ") }}</p>
+{% if workers %}
+  <table>
+  <tr><th>Ящик</th><th>Статус</th><th>Циклов</th><th>Доставлено</th><th>Ошибки</th><th>Последний опрос</th><th>Дюрация</th><th>Работает</th></tr>
+  {% for w in workers %}
+  <tr>
+    <td>{{ "#" ~ w.mailbox_id }} {{ w.name }}</td>
+    <td class="{{ 'ok' if w.state == 'polling' or w.state == 'delivering' else ('err' if w.state == 'error' else 'muted') }}">{{ w.state }}</td>
+    <td>{{ fmt_n(w.cycles) }}</td>
+    <td>{{ fmt_n(w.delivered) }}</td>
+    <td class="{{ 'err' if w.errors else '' }}">{{ fmt_n(w.errors) }}</td>
+    <td>{{ "ещё не было" if w.last_poll_at is none else fmt_ts(w.last_poll_at) }}</td>
+    <td>{{ (w.last_poll_ms // 1000) ~ ". " ~ (w.last_poll_ms % 1000) if w.last_poll_ms is not none else "—" }}</td>
+    <td>{{ fmt_age(w.age_sec) }}</td>
+  </tr>
+  {% endfor %}
+  </table>
+  {% if workers | selectattr('last_error', 'ne', none) | list %}
+  <p class="muted lasterr">Последняя ошибка:</p>
+  <ul>
+  {% for w in workers %}{% if w.last_error %}<li>{{ "# " ~ w.mailbox_id }}: {{ esc(w.last_error[:120]) }}</li>{% endif %}{% endfor %}
+  </ul>
+  {% endif %}
 {% else %}
   <p class="muted">Активных воркеров нет.</p>
 {% endif %}
+
+<h2>Ресурсы процесса (pid {{ proc.pid }})</h2>
+<div class="cards">
+  <div class="card"><div class="num">{{ fmt_mb(proc.rss_bytes) }}</div><div>RAM (RSS)</div></div>
+  <div class="card"><div class="num">{{ "%.1f"|format(proc.cpu_pct) if proc.cpu_pct is not none else "—" }}%</div><div>CPU (среднее)</div></div>
+  <div class="card"><div class="num">{{ "%.1f"|format(proc.cpu_sec) if proc.cpu_sec is not none else "—" }}</div><div>CPU c запуск</div></div>
+  <div class="card"><div class="num">{{ fmt_n(proc.threads) }}</div><div>потоков</div></div>
+  <div class="card"><div class="num">{{ fmt_n(proc.fd_count) }}</div><div>открытых файлов</div></div>
+</div>
+<p class="muted">CPU % — среднее с момента запуска процесса ({{ proc.ncpu }} ядер доступно). У каждого воркера — свои метрики активности выше.</p>
 
 <h2>Ошибки (последние)</h2>
 {% if recent_err %}

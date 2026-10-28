@@ -55,12 +55,50 @@ async def _admin_approve_mb(mid: int) -> tuple[bool, str]:
     return await admin_decide(mb_id=mid, approve=True)
 
 
+def _fmt_mb(v: int | None) -> str:
+    if v is None:
+        return "—"
+    return f"{v / (1024*1024):.0f} MB"
+
+
+def _fmt_age(sec: int | None) -> str:
+    if sec is None:
+        return "—"
+    sec = int(sec)
+    if sec < 60:
+        return f"{sec} с"
+    if sec < 3600:
+        return f"{sec // 60} мин"
+    return f"{sec // 3600} ч {sec % 3600 // 60} мин"
+
+
+def _fmt_numb(v: int | None) -> str:
+    return str(v) if v is not None else "—"
+
+
+def _fmt_ts(epoch: float | None) -> str:
+    if epoch is None:
+        return "—"
+    try:
+        from datetime import datetime, timedelta, timezone
+
+        # Moscow time (UTC+3) — the admin's local time, no DST in Russia.
+        dt = datetime.fromtimestamp(epoch, tz=timezone.utc) + timedelta(hours=3)
+        return dt.strftime("%d.%m %H:%M МСК")
+    except (OSError, ValueError, OverflowError):
+        return "—"
+
+
 def create_admin_app() -> FastAPI:  # type: ignore[name-defined]
     from fastapi import FastAPI
 
     app = FastAPI(title="mail2tg admin", docs_url=None, redoc_url=None)
     templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
     templates.env.globals["esc"] = html.escape
+    templates.env.globals["fmt_mb"] = _fmt_mb
+    templates.env.globals["fmt_age"] = _fmt_age
+    templates.env.globals["fmt_n"] = _fmt_numb
+    templates.env.globals["fmt_ts"] = _fmt_ts
 
     # ---- auth ----
 
@@ -156,6 +194,26 @@ def create_admin_app() -> FastAPI:  # type: ignore[name-defined]
 
         status_counts = {k: v for k, v in boxes}
         active_workers = runtime.app.pool.active_ids if runtime.app is not None else []
+        workers = runtime.app.pool.snapshot() if runtime.app is not None else []
+        if workers:
+            async with get_session_factory()() as session2:
+                names = dict(
+                    (
+                        await session2.execute(
+                            select(Mailbox.id, Mailbox.name).where(
+                                Mailbox.id.in_(active_workers)
+                            )
+                        )
+                    ).all()
+                )
+            for w in workers:
+                w["name"] = names.get(w["mailbox_id"], "?")
+        else:
+            workers = []
+
+        from app.metrics import process_snapshot
+
+        proc = process_snapshot()
 
         return _page(
             request,
@@ -163,6 +221,8 @@ def create_admin_app() -> FastAPI:  # type: ignore[name-defined]
             users_total=users_total,
             status_counts=status_counts,
             active_workers=active_workers,
+            workers=workers,
+            proc=proc,
             pending=pending,
             recent_err=recent_err,
             recent_logs=recent_logs,
