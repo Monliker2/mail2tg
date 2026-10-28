@@ -22,7 +22,7 @@
     <td>{{ fmt_n(w.delivered) }}</td>
     <td class="{{ 'err' if w.errors else '' }}">{{ fmt_n(w.errors) }}</td>
     <td>{{ "ещё не было" if w.last_poll_at is none else fmt_ts(w.last_poll_at) }}</td>
-    <td>{{ (w.last_poll_ms // 1000) ~ ". " ~ (w.last_poll_ms % 1000) if w.last_poll_ms is not none else "—" }}</td>
+    <td>{{ fmt_ms(w.last_poll_ms) }}</td>
     <td>{{ fmt_age(w.age_sec) }}</td>
   </tr>
   {% endfor %}

@@ -76,6 +76,16 @@ def _fmt_numb(v: int | None) -> str:
     return str(v) if v is not None else "—"
 
 
+def _fmt_ms(v: int | None) -> str:
+    """Millisecond duration → readable string."""
+    if v is None:
+        return "—"
+    if v < 1000:
+        return f"{v} мс"
+    sec = v / 1000.0
+    return f"{sec:.1f} с"
+
+
 def _fmt_ts(epoch: float | None) -> str:
     if epoch is None:
         return "—"
@@ -98,6 +108,7 @@ def create_admin_app() -> FastAPI:  # type: ignore[name-defined]
     templates.env.globals["fmt_mb"] = _fmt_mb
     templates.env.globals["fmt_age"] = _fmt_age
     templates.env.globals["fmt_n"] = _fmt_numb
+    templates.env.globals["fmt_ms"] = _fmt_ms
     templates.env.globals["fmt_ts"] = _fmt_ts
 
     # ---- auth ----
