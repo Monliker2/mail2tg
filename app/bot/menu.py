@@ -30,7 +30,7 @@ import logging
 
 from aiogram import Dispatcher, Router
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy import select
 
 from app.bot import runtime
@@ -220,16 +220,44 @@ async def routes_screen(message: Message, owner_tg: int | None = None) -> None:
                 }
             )
     if not items:
-        await message.answer(
-            "Маршрутов пока нет — письма идут только в чат, где ящик подключён.\n"
-            "Добавьте ещё один чат: в том чате отправьте /route add <id ящика> — и он появится здесь."
-        )
+        # No routes at all: warn that delivery is OFF, and offer one-tap
+        # «add THIS chat» per the user's mailbox so the id-confusion path
+        # (/route add <chat>) isn't needed.
+        tg_now = owner_tg if owner_tg is not None else message.from_user.id
+        async with get_session_factory()() as session:
+            mine = (
+                (await session.execute(select(Mailbox).where(Mailbox.user_id == tg_now).order_by(Mailbox.id)))
+                .scalars()
+                .all()
+            )
+        if mine:
+            lines = "\n".join(
+                f"#{m.id} · {m.name}" for m in mine
+            )
+            kb = [
+                [InlineKeyboardButton(
+                    text=f"＋ Ящик #{m.id} ({m.name[:20]}): принимать сюда",
+                    callback_data=f"rt:addchat:{m.id}",
+                )]
+                for m in mine
+            ]
+            await message.answer(
+                "⚠️ Маршруты отсутствуют — **письма сейчас никуда не доставляются.**\n"
+                "Кнопка ниже подключит этот чат к ящику (без /route add и без id):\n\n"
+                + lines,
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=kb),
+            )
+        else:
+            await message.answer(
+                "Маршрутов пока нет — и ящиков нет. Подключи почту: `/mailbox add`."
+            )
         return
     await message.answer(
         "📡 Куда уходят письма\n"
         "Клик по маршруту — спросит удалить.\n"
-        "Добавить чат: в нужном чате /route add <id ящика>.",
-        reply_markup=routes_kb(items),
+        "Кнопка «＋ Этот чат» — подключить текущий чат к ящику.",
+        reply_markup=routes_kb(items, chat_id=message.chat.id),
     )
 
 
@@ -268,6 +296,41 @@ async def cb_rt_delgo(query: CallbackQuery) -> None:
     msg = _qmessage(query)
     if msg is not None:
         await msg.answer(f"🗑 Маршрут #{rid} (ящик #{mid}) удалён.")
+        await routes_screen(msg, owner_tg=tg)
+
+
+async def cb_rt_addchat(query: CallbackQuery) -> None:
+    """One-tap: add the CURRENT chat as a delivery destination for mailbox <mid>.
+
+    No /route add, no id typing — the classic mailbox-vs-chat-id mistake
+    is structurally impossible on this path."""
+    from app.db.models import Route
+
+    mid = int(query.data.split(":")[2])
+    tg = _presser(query)
+    chat_id = query.message.chat.id
+    async with get_session_factory()() as session:
+        owned = (
+            await session.scalar(
+                select(Mailbox.id).where(Mailbox.id == mid, Mailbox.user_id == tg)
+            )
+        ) is not None
+        if not owned:
+            await query.answer("ящик не найден (или не твой)")
+            return
+        exists = await session.scalar(
+            select(Route.id).where(Route.mailbox_id == mid, Route.chat_id == chat_id)
+        )
+        if exists is not None:
+            await query.answer("этот чат уже подключён")
+            return
+        label = query.message.chat.title or str(chat_id)
+        session.add(Route(mailbox_id=mid, chat_id=chat_id, label=label))
+        await session.commit()
+    await query.answer(f"чат подключён к ящику #{mid}")
+    msg = _qmessage(query)
+    if msg is not None:
+        await msg.answer(f"✅ Этот чат теперь будет получать письма от ящика #{mid}.")
         await routes_screen(msg, owner_tg=tg)
 
 
@@ -437,6 +500,7 @@ def build_menu_router() -> Router:
     # маршруты
     r.callback_query(lambda c: c.data and c.data.startswith("rt:delask:"))(cb_rt_delask)
     r.callback_query(lambda c: c.data and c.data.startswith("rt:delgo:"))(cb_rt_delgo)
+    r.callback_query(lambda c: c.data and c.data.startswith("rt:addchat:"))(cb_rt_addchat)
     return r
 
 

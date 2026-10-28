@@ -81,10 +81,11 @@ def smtp_delete_confirm_kb(mid: int) -> InlineKeyboardMarkup:
     )
 
 
-def routes_kb(items: list[dict]) -> InlineKeyboardMarkup:
+def routes_kb(items: list[dict], chat_id: int | None = None) -> InlineKeyboardMarkup:
     """Per-route remove buttons. ``items`` rows:
     {"route_id","mailbox_id","mailbox_name","status","chat_id","route_label"}."""
     kb: list[list[InlineKeyboardButton]] = []
+    _seen: set[int] = set()
     for it in items:
         icon = STATUS_ICON.get(it.get("status", ""), "•")
         lab = str(it.get("route_label") or "").strip()
@@ -98,6 +99,19 @@ def routes_kb(items: list[dict]) -> InlineKeyboardMarkup:
                 )
             ]
         )
+        mid = it["mailbox_id"]
+        if (
+            chat_id is not None
+            and mid not in _seen
+            and int(it["chat_id"]) != int(chat_id)
+        ):
+            kb.append(
+                [InlineKeyboardButton(
+                    text="＋ Этот чат: принимать сюда",
+                    callback_data=f"rt:addchat:{mid}",
+                )]
+            )
+            _seen.add(mid)
     return InlineKeyboardMarkup(inline_keyboard=kb)
 
 

@@ -419,7 +419,25 @@ async def cmd_route(message: Message) -> None:
         async with get_session_factory()() as session:
             mb = (await session.execute(select(Mailbox).where(Mailbox.id == mid))).scalar_one_or_none()
             if mb is None or mb.user_id != tg:
-                await message.answer("❌ ящик не найден или не твой")
+                # Helpful error: show the user's own mailboxes so the
+                # mailbox-id vs chat-id confusion (very common) self-corrects.
+                mine = (
+                    await session.execute(select(Mailbox).where(Mailbox.user_id == tg))
+                ).scalars().all()
+                if mine:
+                    lines = " · ".join(f"#{m.id} {html.escape(m.name)}" for m in mine)
+                    await message.answer(
+                        f"❌ Ящика #{mid} нет (или это не твой). "
+                        f"ВНИМАНИЕ: это ID ящика, а не ID чата.\n"
+                        f"Твои ящики: {lines}\n"
+                        f"Повтори с нужным: `/route add <id>`"
+                    )
+                else:
+                    await message.answer(
+                        f"❌ Ящиков пока не подключено — начни с `/mailbox add` "
+                        "(601721138 — это ID чата, а не ящика)." if mid == message.chat.id
+                        else f"❌ Ящиков пока не подключено — начни с `/mailbox add`."
+                    )
                 return
             chat_id = message.chat.id
             exists = (
