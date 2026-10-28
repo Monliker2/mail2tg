@@ -16,10 +16,10 @@ from app.imap.manager import ImapAuthError, ImapConnError
 
 log = logging.getLogger(__name__)
 
-# delivery(mailbox_id, uid, raw_bytes) -> bool
+# delivery(mailbox_id, uid, raw_bytes, oversize, msg_size) -> bool
 #   True  → message is settled (delivered / skipped / gave up) → watermark may advance
 #   False → still retrying → worker must HOLD the watermark for the next cycle
-DeliveryCallback = Callable[[int, int, bytes], Awaitable[bool]]
+DeliveryCallback = Callable[[int, int, bytes, bool, int], Awaitable[bool]]
 
 
 class MailboxWorker:
@@ -64,12 +64,14 @@ class MailboxWorker:
                     continue
 
                 all_ok = True
-                for uid, raw in messages:
+                for it in messages:
                     try:
-                        settled = await self.delivery(self.mailbox_id, uid, raw)
+                        settled = await self.delivery(
+                            self.mailbox_id, it.uid, it.raw, it.oversize, it.size
+                        )
                     except Exception:
                         log.exception(
-                            "delivery failed mb=%s uid=%s", self.mailbox_id, uid
+                            "delivery failed mb=%s uid=%s", self.mailbox_id, it.uid
                         )
                         settled = False
                     if not settled:

@@ -34,9 +34,8 @@ def test_wizard_steps_advance_state() -> None:
 
     steps = [
         h.wizard_start, h.wiz_host, h.wiz_port, h.wiz_ssl, h.wiz_login,
-        e.cmd_mailbox_smtp, e.wiz_smtp_host, e.wiz_smtp_port,
+        e.cmd_mailbox_smtp_tg, e.wiz_smtp_host, e.wiz_smtp_port,
         e.wiz_smtp_tls, e.wiz_smtp_login,
-        e._reply_start,  # sets ReplyText.text
     ]
     for fn in steps:
         src = inspect.getsource(fn)
@@ -49,7 +48,7 @@ def test_fsm_roundtrip_with_real_storage() -> None:
     from aiogram.fsm.context import FSMContext
     from aiogram.fsm.storage.memory import MemoryStorage
 
-    from app.bot.state import AddMailbox, AddSmtp, ReplyText
+    from app.bot.state import AddMailbox, AddSmtp
 
     async def run() -> None:
         ctx = FSMContext(storage=MemoryStorage(), key=("chat", 1, "user", 1))
@@ -60,8 +59,6 @@ def test_fsm_roundtrip_with_real_storage() -> None:
         assert (data["host"], data["port"]) == ("imap.ex.ru", 993)
         await ctx.set_state(AddSmtp.tls)
         assert await ctx.get_state() == "AddSmtp:tls"
-        await ctx.set_state(ReplyText.text)
-        assert await ctx.get_state() == "ReplyText:text"
         await ctx.clear()
         assert await ctx.get_state() is None
 

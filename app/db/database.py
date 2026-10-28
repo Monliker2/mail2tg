@@ -5,6 +5,7 @@ the door open to Postgres later via the DB_PATH switch to a postgres URL.
 """
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -69,13 +70,22 @@ def get_session_factory() -> async_sessionmaker[AsyncSession]:
 
 
 async def init_db() -> None:
-    """Create all tables (idempotent, create_all) + additive column migrations."""
+    """Create all tables (idempotent, create_all) + clean up the retired
+    billing layer on pre-v3 databases (plans/payments/subscriptions +
+    users.credits_cents).
+
+    The destructive part runs OUTSIDE the create_all transaction on a separate
+    stdlib connection — see ``app.db.migrate`` for why (SQLite foreign-key
+    + PRAGMA-in-transaction pitfalls). Fresh installs no-op there.
+    """
     import app.db.models  # noqa: F401
     from app.db.migrate import migrate_additive
 
-    async with get_engine().begin() as conn:
+    engine = get_engine()  # ensures the SQLite file exists by now
+    url = _resolve_url()
+    await asyncio.to_thread(migrate_additive, url)
+    async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-        await migrate_additive(conn)
 
 
 @asynccontextmanager

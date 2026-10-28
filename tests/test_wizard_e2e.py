@@ -64,7 +64,11 @@ def test_wizard_password_persists_mailbox(tmp_path) -> None:
     # handlers.py does `from app.imap.manager import test_connection` — patch
     # the NAME INSIDE handlers to keep the stub in effect.
     imap_mgr.test_connection = lambda host, port, use_ssl, user, pw: None
+    imap_mgr.highest_uid_for = (
+        lambda host, port, use_ssl, user, pw, folder="INBOX", timeout=None: 42
+    )
     _h.test_connection = imap_mgr.test_connection
+    _h.highest_uid_for = imap_mgr.highest_uid_for
 
     async def run() -> None:
         await init_db()

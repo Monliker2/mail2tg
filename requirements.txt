@@ -5,6 +5,7 @@ aiosqlite>=0.20
 sqlalchemy[asyncio]>=2.0.30
 imapclient>=3.0.0
 html2text>=2024.2.26
+beautifulsoup4>=4.12
 cryptography>=42.0
 pydantic>=2.7
 pydantic-settings>=2.3

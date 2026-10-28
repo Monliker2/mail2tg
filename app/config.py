@@ -37,28 +37,50 @@ class Settings(BaseSettings):
 
     # --- Security ---
     ENCRYPTION_KEY: str = ""
+    # /healthz bind access control. The app binds HOST (default 0.0.0.0 so
+    # the admin UI is reachable), but the /healthz diagnostic is additionally
+    # restricted to these client IPs (comma list, bare host or CIDR; ``*``
+    # opens it publicly — not recommended). Defaults to loopback = off-limits
+    # externally.
+    HEALTHZ_ALLOWED_IPS: str = "127.0.0.1,::1"
+    # Admin web login brute-force lockout (per remote IP).
+    LOGIN_MAX_ATTEMPTS: int = 10
+    LOGIN_LOCK_SECONDS: int = 900
+    # SSRF guard: restrict the IMAP/SMTP hosts a user may configure to this
+    # allowlist (comma-separated hostnames or CIDR). Empty = allow all
+    # outbound (safe for a single-operator deployment). When set, only hosts
+    # whose name (or resolved address) is allowed pass the pre-connect check.
+    MAIL_HOST_ALLOWLIST: str = ""
 
     # --- Delivery ---
     ATTACHMENT_MAX_BYTES: int = 52_428_800  # 50 MB
     MESSAGE_CHUNK_CHARS: int = 4000
     IDLE_TIMEOUT_SECONDS: int = 2880
     POLL_INTERVAL_SECONDS: int = 60
-    # Retention: last N delivered messages per user kept for /reply <id> · /source <id>.
+    # Retention: last N delivered messages per user kept for /source <id>.
     DELIVERY_RECORDS_PER_USER: int = 200
+    # --- Raw-mail RAM cache (replaces on-disk .eml; "RAM over disk") ---
+    # Cap on the in-memory LRU of raw delivered bytes so /source stays usable
+    # for recent mail without any plaintext on the volume. Small on purpose.
+    RAW_CACHE_MAX_BYTES: int = 64 * 1024 * 1024   # 64 MiB
+    RAW_CACHE_MAX_ITEMS: int = 256
+    # --- OOM guard: hard cap on a single raw mail the worker will ever load ---
+    # Bodies larger than this are rejected (skipped_oversize + notice) before
+    # any of their bytes enter memory.  Set to the agreed 500 MB ceiling.
+    # In practice the effective load cap is min(this, ATTACHMENT_MAX_BYTES),
+    # because anything above the attachment limit is rejected downstream anyway.
+    MAX_MAIL_BYTE_CAP: int = 500 * 1024 * 1024
+    # Per cycle: max raw mail bytes one worker may read from IMAP before it
+    # stops for the cycle.  A backlog can't pile N bodies into RAM at once;
+    # the remainder waits for the next cycle.  Set >= MAX_MAIL_BYTE_CAP so a
+    # single in-cap message always fits; the effective bound on what actually
+    # gets loaded is the Telegram attachment limit.
+    MAX_BATCH_BYTES: int = 500 * 1024 * 1024
+    # Per cycle: max messages one worker reads from IMAP before it stops.
+    MAX_BATCH_MESSAGES: int = 64
 
-    # --- Platega billing (optional; leave empty to disable payments) ---
-    PLATEGA_MERCHANT_ID: str = ""
-    PLATEGA_SECRET: str = ""
-    PLATEGA_BASE_URL: str = "https://app.platega.io"
-    # Public HTTPS URL of THIS service (reverse proxy / tunnel). Used as the
-    # callback base for payment webhooks — must be public, valid CA cert.
-    PUBLIC_BASE_URL: str = ""
-
-    # --- Wallet / billing ---
-    WALLET_ENABLED: bool = True
-    # Wallet rate: cents credited per 1 ₽ spent (100 = 1:1, i.e. 1 ₽ = 1 mailbox slot).
-    WALLET_CENTS_PER_RUB: int = 100
-    # Kill-switch for paid SMTP replies (also per-plan via Plan.smtp_replies).
+    # --- Outgoing mail (replies) ---
+    # Global kill-switch for SMTP replies (off = all replies refused).
     SMTP_REPLIES_ENABLED: bool = True
     RATE_REPLY_PER_HOUR: int = 20
 
@@ -75,6 +97,10 @@ class Settings(BaseSettings):
     @classmethod
     def _coerce_ids(cls, v: object) -> str:
         return str(v or "").strip()
+
+    @property
+    def healthz_allowed_set(self) -> list[str]:
+        return [h.strip() for h in self.HEALTHZ_ALLOWED_IPS.split(",") if h.strip()]
 
     @property
     def admin_tg_id_set(self) -> set[str]:

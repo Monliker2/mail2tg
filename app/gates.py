@@ -3,11 +3,18 @@
 Pure logic shared by bot handlers and admin web. Operates on an
 sqlalchemy.AsyncSession (session is provided by the caller, which owns
 the transaction/commit — these helpers do NOT commit).
+
+Quota model (no plans, no billing):
+  * effective limit  = user.per_user_max_mailboxes (admin override)
+                       or PER_USER_MAX_MAILBOXES (global default);
+  * global cap       = "global_max_mailboxes" setting (or GLOBAL_MAX_MAILBOXES);
+  * approval         = "approval_required" setting (or APPROVAL_REQUIRED).
 """
 from __future__ import annotations
 
 import datetime as dt
 import logging
+
 from dataclasses import dataclass
 
 from sqlalchemy import delete, func, select
@@ -33,16 +40,13 @@ async def _setting_int(session, key: str, default: int) -> int:
 
 
 async def effective_user_limit(session, tg_id: int) -> int:
+    """Per-user mailbox limit: admin override for this user, else the global default."""
     s = get_settings()
-    from app.db.models import Plan, User
+    from app.db.models import User
 
     user = await session.get(User, tg_id)
     if user and user.per_user_max_mailboxes is not None:
         return user.per_user_max_mailboxes
-    if user and user.plan_id:
-        plan = await session.get(Plan, user.plan_id)
-        if plan:
-            return plan.max_mailboxes
     return s.PER_USER_MAX_MAILBOXES
 
 
@@ -60,7 +64,6 @@ async def user_active_mailboxes(session, tg_id: int) -> int:
 async def can_add_mailbox(session, tg_id: int) -> GateResult:
     from app.db.models import Mailbox, User
 
-    s = get_settings()
     user = await session.get(User, tg_id)
     if user is None:
         return GateResult(False, "юзер не найден (начни с /start)")
@@ -73,7 +76,7 @@ async def can_add_mailbox(session, tg_id: int) -> GateResult:
         return GateResult(
             False,
             f"лимит ящиков: {limit} (у тебя уже {used}). "
-            "Повысь тариф или попроси админа поднять лимит.",
+            "Попроси администратора поднять лимит.",
         )
 
     total = (
@@ -83,6 +86,7 @@ async def can_add_mailbox(session, tg_id: int) -> GateResult:
             )
         )
     ).scalar_one()
+    s = get_settings()
     global_max = await _setting_int(session, "global_max_mailboxes", s.GLOBAL_MAX_MAILBOXES)
     if total >= global_max:
         return GateResult(False, "сервер достиг глобального лимита ящиков, попробуй позже")

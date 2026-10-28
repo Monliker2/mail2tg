@@ -65,22 +65,21 @@ def build_start_router() -> Router:
 
     @r.message(CommandStart())
     async def cmd_start(message: Message) -> None:
+        from app.bot.ui import reply_menu_kb
+
         s = get_settings()
         is_admin = str(message.from_user.id) in s.admin_tg_id_set
         text = (
             "📧 **mail2tg** — пересылка входящих IMAP-писем в Telegram.\n\n"
             "Подключи ящик — и новые письма приходят прямо в чат.\n"
             "Вложения до 50 МБ приходят файлом, письмо больше — уведомление.\n\n"
-            "Команды:\n"
-            "• /mailbox add — подключить ящик\n"
-            "• /mailbox list — мои ящики\n"
-            "• /route add <id> — в чат, куда нужны письма\n"
-            "• /me — мои лимиты\n"
-            "• /help — справка"
+            "✉️ **Ответ на письмо:** свайпни моё письмо влево (reply) — напиши текст, "
+            "и я отправлю его на почту с твоего ящика (нужен SMTP — см. «Как пользоваться»).\n\n"
+            "Всё управление — кнопками внизу (меню закреплено)."
         )
         if is_admin:
             text += "\n\n🔧 У тебя права администратора."
-        await message.answer(text, parse_mode="Markdown")
+        await message.answer(text, parse_mode="Markdown", reply_markup=reply_menu_kb())
 
     return r
 
@@ -91,8 +90,14 @@ def build_fallback_router() -> Router:
 
     @r.message()
     async def fallback(message: Message) -> None:
+        from app.bot.ui import reply_menu_kb
+
         if message.from_user is None:
             return
-        await message.answer("Не понял. Команды: /start · /mailbox · /routes · /help")
+        await message.answer(
+            "Действуй кнопками меню внизу — нажми любую строку, она сработает как команда. "
+            "/start — перечитать приветствие.",
+            reply_markup=reply_menu_kb(),
+        )
 
     return r

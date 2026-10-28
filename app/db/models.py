@@ -28,12 +28,8 @@ class User(Base):
     tg_id: Mapped[int] = mapped_column(Integer, primary_key=True)
     is_admin: Mapped[bool] = mapped_column(Boolean, default=False)
     status: Mapped[str] = mapped_column(String(16), default="active")  # active|banned
-    plan_id: Mapped[int] = mapped_column(Integer, ForeignKey("plans.id"), default=1)
+    # Per-user mailbox limit override (admin panel). NULL = use global default.
     per_user_max_mailboxes: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    # Internal wallet (cents). 1 ₽ (100) = 1 extra mailbox slot.
-    # Credited on payment (admin can also top up manually); never goes negative.
-    credits_cents: Mapped[int] = mapped_column(Integer, default=0)
-    # Fernet token; only decrypt on demand, never store plaintext.
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
     mailboxes: Mapped[list[Mailbox]] = relationship(
@@ -42,26 +38,6 @@ class User(Base):
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"<User tg_id={self.tg_id} status={self.status}>"
-
-
-class Plan(Base):
-    __tablename__ = "plans"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    name: Mapped[str] = mapped_column(String(64), unique=True)
-    max_mailboxes: Mapped[int] = mapped_column(Integer, default=1)
-    approval_required: Mapped[bool] = mapped_column(Boolean, default=True)
-    # --- monetization (admin-configurable in the web panel) ---
-    # Payment link price (cents). 0 = plan is not sold through the bot.
-    price_cents: Mapped[int] = mapped_column(Integer, default=0)
-    # Wallet credit granted on successful payment (cents; 1 ₽ = 1 extra mailbox slot).
-    grant_cents: Mapped[int] = mapped_column(Integer, default=0)
-    smtp_replies: Mapped[bool] = mapped_column(Boolean, default=False)
-    approval_bypass: Mapped[bool] = mapped_column(Boolean, default=False)
-    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
-
-    def __repr__(self) -> str:  # pragma: no cover
-        return f"<Plan {self.name} max={self.max_mailboxes}>"
 
 
 class Mailbox(Base):
@@ -167,7 +143,7 @@ class RateEvent(Base):
 
 
 class DeliveryRecord(Base):
-    """A stored delivered email — powers /reply <id> and /source <id>.
+    """A stored delivered email — powers inline-reply (swipe-left) and /source <id>.
 
     Kept separate from the dedup ledger so the ledger stays a tiny hot-path
     index and records can be GC'd independently (e.g. admin "purge").
@@ -208,39 +184,3 @@ class EventLog(Base):
     action: Mapped[str] = mapped_column(String(48))
     detail: Mapped[str] = mapped_column(String(512), default="")
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True)
-
-
-class Payment(Base):
-    """One Platega transaction attempt (idempotent by the external id)."""
-
-    __tablename__ = "payments"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    # Platega transactionId (uuid) — UNIQUE: webhook retries must not double-credit.
-    txn_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
-    tg_id: Mapped[int] = mapped_column(Integer, index=True)
-    plan_id: Mapped[int] = mapped_column(Integer, ForeignKey("plans.id"))
-    amount_cents: Mapped[int] = mapped_column(Integer, default=0)
-    # pending | confirmed | canceled | chargedback
-    status: Mapped[str] = mapped_column(String(16), default="pending")
-    raw: Mapped[str] = mapped_column(Text, default="")
-    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
-    updated_at: Mapped[dt.datetime] = mapped_column(
-        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
-    )
-
-
-class Subscription(Base):
-    """Billing placeholder (future plans/payments)."""
-
-    __tablename__ = "subscriptions"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    tg_id: Mapped[int] = mapped_column(Integer, index=True)
-    plan_id: Mapped[int] = mapped_column(Integer, ForeignKey("plans.id"))
-    activated_at: Mapped[dt.datetime] = mapped_column(
-        DateTime(timezone=True), default=_utcnow
-    )
-    expires_at: Mapped[dt.datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )

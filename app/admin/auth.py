@@ -2,10 +2,15 @@
 
 Single username/password from env; signed+timeboxed cookie via itsdangerous.
 No user table needed — admins are the operator themselves.
+
+Adds per-remote-IP brute-force lockout so a bad password can't be guessed
+online at unbounded rate.  In-memory (resets on restart) — appropriate since
+the admin UI sits behind an operator-controlled network.
 """
 from __future__ import annotations
 
 import secrets
+import threading
 import time
 
 from itsdangerous import BadSignature, URLSafeTimedSerializer
@@ -49,3 +54,46 @@ def read_session(cookie: str | None) -> str | None:
         return str(u) if u else None
     except BadSignature:
         return None
+
+
+# ---------------- login brute-force lockout (per remote IP) ----------------
+
+_attempts: dict[str, list[float]] = {}          # ip -> [ts, ...]
+_locks: dict[str, float] = {}                    # ip -> lock-until ts
+_lock = threading.Lock()
+
+
+def _ip_allowed(ip: str | None) -> tuple[bool, int]:
+    """Returns (allowed, retry_after_sec)."""
+    s = get_settings()
+    now = time.monotonic()
+    ip = ip or "unknown"
+    with _lock:
+        for k in list(_locks.keys()):
+            if now >= _locks[k]:
+                _locks.pop(k, None)
+        if ip in _locks:
+            return False, max(0, int(_locks[ip] - now))
+        win = [t for t in _attempts.get(ip, []) if now - t < s.LOGIN_LOCK_SECONDS]
+        if len(win) >= max(1, s.LOGIN_MAX_ATTEMPTS):
+            _locks[ip] = now + s.LOGIN_LOCK_SECONDS
+            _attempts[ip] = []
+            return False, s.LOGIN_LOCK_SECONDS
+        return True, 0
+
+
+def record_login_attempt(ip: str | None) -> None:
+    """Called ONLY on a failed login (do NOT also call on success — success
+    is signalled via ``note_success`` which clears the window)."""
+    now = time.monotonic()
+    ip = ip or "unknown"
+    with _lock:
+        _attempts.setdefault(ip, []).append(now)
+
+
+def note_success(ip: str | None) -> None:
+    ip = ip or "unknown"
+    with _lock:
+        _attempts.pop(ip, None)
+        _locks.pop(ip, None)
+

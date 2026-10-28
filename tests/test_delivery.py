@@ -36,8 +36,8 @@ async def _make(tg: int, chat: int) -> int:
 
 
 def _senders(cap: dict):
-    async def text_sender(chat_id, text):
-        cap.setdefault("text", []).append((chat_id, text))
+    async def text_sender(chat_id, text, reply_markup=None):
+        cap.setdefault("text", []).append((chat_id, text, reply_markup))
         if cap.get("fail_text"):
             raise RuntimeError("text failed")
 
@@ -59,7 +59,7 @@ def test_deliver_plain_to_route(env) -> None:
 
     _mid, rep, cap = run_async(run())
     assert rep.delivered == 1, rep
-    assert any("Hi there" in t for _, t in cap.get("text", []))
+    assert any("Hi there" in t for _, t, _ in cap.get("text", []))
     assert cap.get("text")
 
 
@@ -78,8 +78,39 @@ def test_deliver_oversize_skips(env) -> None:
     rep, cap = run_async(run())
     assert rep.skipped_oversize is True
     assert rep.delivered == 0
-    joined = " ".join(t for _, t in cap.get("text", []))
+    joined = " ".join(t for _, t, _ in cap.get("text", []))
     assert ("пропущено" in joined) or ("слишком большое" in joined)
+
+
+def test_deliver_plain_single_message(env) -> None:
+    """Header + short body must fit in ONE text message (not two)."""
+    async def run():
+        mid = await _make(2004, 999)
+        cap: dict = {}
+        ts, fs = _senders(cap)
+        rep = await deliver_message(mid, 1, PLAIN_MAIL, text_sender=ts, file_sender=fs)
+        return rep, cap
+
+    rep, cap = run_async(run())
+    assert rep.delivered == 1, rep
+    texts = [t for _, t, _ in cap.get("text", [])]
+    assert len(texts) == 1, f"expected exactly 1 text message, got {len(texts)}: {texts!r}"
+    assert "Hi there" in texts[0] and "Hello world." in texts[0]
+    assert "от: " in texts[0]
+    # inline-reply tag: hidden record marker in the text
+    import re as _re
+
+    m = _re.search(r"mail2tg:(\d+)", texts[0])
+    assert m is not None, f"no inline-reply tag in {texts[0]!r}"
+    # first message carries the «Исходник» action button (reply is by swipe-left)
+    _, _, kb = cap["text"][0]
+    assert kb is not None, "first message must carry action buttons"
+    labels = {b.text for row in kb.inline_keyboard for b in row}
+    assert "📄 Исходник" in labels, f"labels: {labels}"
+    assert not any("Отв" in lab for lab in labels), f"no reply button expected: {labels}"
+    # buttons attach to EXACTLY one message (the header+body one)
+    kb_msgs = [mk is not None for _, _, mk in cap["text"]]
+    assert kb_msgs == [True], f"button layout: {kb_msgs}"
 
 
 def test_dedup_same_message_id(env) -> None:

@@ -13,6 +13,7 @@ from app.config import get_settings
 from app.crypto import decrypt_secret_safe
 from app.db.database import get_session_factory
 from app.db.models import EventLog, Mailbox
+from sqlalchemy import select
 from app.outbox.smtp import (
     SmtpAccount,
     SmtpAuthError,
@@ -46,12 +47,22 @@ def _rate_ok(tg_id: int) -> bool:
 
 
 async def can_reply(tg_id: int, mailbox_id: int) -> tuple[bool, str]:
-    """(ok, reason) — check ownership, plan, SMTP config, user status."""
-    from app.billing.wallet import plan_allows_replies
-
+    """(ok, reason) — check global switch, ownership, SMTP config, user status."""
     s = get_settings()
-    if not s.SMTP_REPLIES_ENABLED:
-        return False, "ответы по SMTP администратором выключены"
+    from app.db.models import Setting
+
+    enabled = s.SMTP_REPLIES_ENABLED
+    try:
+        async with get_session_factory()() as session:
+            row = (
+                await session.execute(select(Setting).where(Setting.key == "smtp_replies_enabled"))
+            ).scalar_one_or_none()
+        if row is not None:
+            enabled = row.value.strip().lower() in ("1", "true", "yes", "on")
+    except Exception:  # noqa: BLE001
+        pass  # keep env default
+    if not enabled:
+        return False, "ответы по SMTP выключены администратором"
     async with get_session_factory()() as session:
         mb = await session.get(Mailbox, mailbox_id)
         if mb is None:
@@ -59,9 +70,7 @@ async def can_reply(tg_id: int, mailbox_id: int) -> tuple[bool, str]:
         if mb.user_id != tg_id:
             return False, "это не твой ящик"
         if mb.smtp_host is None or mb.smtp_pass_encrypted is None:
-            return False, "у ящика не настроен SMTP — добавь в боте: `/smtp <id>ящика`"
-    if not await plan_allows_replies(tg_id):
-        return False, "твой план без прав на ответы. План Pro открывает /reply"
+            return False, "у ящика не настроен SMTP — добавь в боте: `/mailbox smtp <id_ящика>`"
     return True, ""
 
 
@@ -82,7 +91,7 @@ async def send_reply_safe(
         return False, reason
     if not _rate_ok(tg_id):
         await _log(tg_id, mailbox_id, "reply_rate_limited", f"лимит {get_settings().RATE_REPLY_PER_HOUR}/ч")
-        return False, "лимит ответов в час исчерпан (по плану 20/ч) — попробуй позже"
+        return False, "лимит ответов в час исчерпан — попробуй позже"
 
     async with get_session_factory()() as session:
         mb = await session.get(Mailbox, mailbox_id)

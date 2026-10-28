@@ -21,10 +21,11 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 from app.bot import runtime
-from app.bot.state import AddSmtp
+from app.bot.state import AddSmtp, EditImap
 from app.crypto import encrypt_secret
 from app.db.database import get_session_factory
 from app.db.models import Mailbox, User
+from app.imap.manager import ImapAuthError, ImapConnError, test_connection
 from sqlalchemy import select
 
 log = logging.getLogger(__name__)
@@ -261,6 +262,169 @@ async def cmd_smtp(message: Message, state: FSMContext) -> None:
 
 
 # ---------------------------------------------------------------------------
+# /mailbox imap <id> — reconfigure incoming (IMAP) settings of an existing box
+# ---------------------------------------------------------------------------
+
+
+async def cb_mailbox_imap(query: CallbackQuery, state: FSMContext) -> None:
+    """mb:imap:<mid> — start the IMAP (incoming) wizard for one mailbox."""
+    from app.bot.handlers import _safe_msg_answer
+
+    mid = int(query.data.split(":", 2)[2])
+    tg = query.from_user.id
+    await query.answer()
+    if query.message is None or not hasattr(query.message, "answer"):
+        return
+    await _safe_msg_answer(query.message, f"📥 IMAP (входящие) для ящика #{mid}:")
+    await cmd_mailbox_imap_tg(query.message, tg, mid, state)
+
+
+async def cmd_mailbox_imap(message: Message, state: FSMContext, rest: list[str]) -> None:
+    if not rest or not rest[0].lstrip("#").isdigit():
+        await message.answer("Формат: `/mailbox imap <id>` — id видно в «📦 Мои ящики»")
+        return
+    mid = int(rest[0])
+    tg = message.from_user.id
+    await cmd_mailbox_imap_tg(message, tg, mid, state)
+
+
+async def cmd_mailbox_imap_tg(message, tg: int, mid: int, state: FSMContext) -> None:
+    """Owner-checked start of the IMAP-reconfigure wizard."""
+    async with get_session_factory()() as s:
+        mb = await s.get(Mailbox, mid)
+        if mb is None or mb.user_id != tg:
+            await message.answer("❌ Ящик не найден или не твой.")
+            return
+        cur_host, cur_port, cur_ssl = mb.host, mb.port, mb.use_ssl
+        cur_user = mb.imap_user
+    await message.answer(
+        f"📥 Настройка входящей почты (IMAP) для ящика #{mid}. "
+        "Это где бот ЧИТАЕТ письма.\n"
+        "Текущие: "
+        f"{cur_host}:{cur_port} (ssl={'да' if cur_ssl else 'нет'}), логин {cur_user}.\n"
+        "/cancel — отмена.\n\n"
+        "Шаг 1. IMAP-хост (например imap.yandex.ru):"
+    )
+    await state.update_data(mailbox_id=mid)
+    await state.set_state(EditImap.host)
+
+
+async def wiz_imap_host(message: Message, state: FSMContext) -> None:
+    t = (message.text or "").strip()
+    if not t or " " in t:
+        await message.answer("Одной строкой хост, напр. `imap.yandex.ru`")
+        return
+    await state.update_data(host=t)
+    await message.answer("Шаг 2. Порт (993 SSL / 143 plain; по умолчанию 993):")
+    await state.set_state(EditImap.port)
+
+
+async def wiz_imap_port(message: Message, state: FSMContext) -> None:
+    t = (message.text or "").strip()
+    if t in ("", "993"):
+        port = 993
+    elif not t.isdigit() or not (1 <= int(t) <= 65535):
+        await message.answer("Числовой порт (1-65535), напр. 993 или 143")
+        return
+    else:
+        port = int(t)
+    await state.update_data(port=port)
+    await message.answer("Шаг 3. SSL? (да/нет, по умолчанию да)")
+    await state.set_state(EditImap.ssl)
+
+
+async def wiz_imap_ssl(message: Message, state: FSMContext) -> None:
+    t = (message.text or "").strip().lower()
+    use_ssl = t not in ("нет", "no", "0", "false", "plain")
+    await state.update_data(use_ssl=use_ssl)
+    await message.answer("Шаг 4. Логин IMAP (обычно тот же e-mail):")
+    await state.set_state(EditImap.login)
+
+
+async def wiz_imap_login(message: Message, state: FSMContext) -> None:
+    t = (message.text or "").strip()
+    if not t:
+        await message.answer("Логин")
+        return
+    await state.update_data(imap_user=t)
+    await message.answer(
+        "Шаг 5. Пароль IMAP (внешний/аппликационный пароль, если провайдер требует):"
+    )
+    await state.set_state(EditImap.password)
+
+
+async def wiz_imap_password(message: Message, state: FSMContext) -> None:
+    pw = (message.text or "").strip()
+    data = await state.get_data()
+    await state.clear()
+    host, port = data["host"], int(data["port"])
+    use_ssl = data["use_ssl"]
+    imap_user = data["imap_user"]
+    mid = data.get("mailbox_id")
+    if len(pw) < 4:
+        await message.answer("Слишком короткий — отмена. `/mailbox imap <id>`")
+        return
+    tg = message.from_user.id
+    try:
+        from app.security import mailhost
+
+        mailhost.check_mail_host(host, int(port))
+    except Exception as e:  # noqa: BLE001 — SSRF/allowlist guard
+        await message.answer(f"❌ IMAP не сохранён: {str(e)[:240]}")
+        return
+    # live connect test, like onboarding
+    import asyncio
+
+    loop = asyncio.get_running_loop()
+
+    def _test() -> tuple[bool, str]:
+        try:
+            test_connection(host, port, use_ssl, imap_user, pw)
+            return True, "ok"
+        except ImapAuthError as e:
+            return False, f"авторизация отклонена: {e}"
+        except ImapConnError as e:
+            return False, f"соединение: {e}"
+        except TimeoutError:
+            return False, "таймаут подключения"
+        except Exception as e:  # noqa: BLE001
+            return False, str(e)[:240]
+
+    ok, reason = await loop.run_in_executor(None, _test)
+    if not ok:
+        await message.answer(
+            f"❌ Подключение не удалось — ничего не менял.\n{reason}"
+        )
+        return
+
+    async with get_session_factory()() as s:
+        mb = await s.get(Mailbox, int(mid)) if mid is not None else None
+        if mb is None or mb.user_id != tg:
+            await message.answer("Ящик не найден или это не твой.")
+            return
+        mb.host = host
+        mb.port = port
+        mb.use_ssl = use_ssl
+        mb.imap_user = imap_user
+        mb.pass_encrypted = encrypt_secret(pw)
+        mb.last_error = None
+        mb_id = mb.id
+        status = mb.status
+        await s.commit()
+    # restart the worker if it was running — it re-reads the DB row each cycle,
+    # so new credentials apply immediately without dropping the UID watermark.
+    if runtime.app is not None:
+        if status == "active":
+            await runtime.app.pool.stop(mb_id)
+            runtime.app.pool.start(mb_id)
+    await message.answer(
+        f"✅ IMAP обновлён для ящика #{mb_id}. "
+        f"host: {host}:{port} · ssl: {'да' if use_ssl else 'нет'}\n"
+        "Старые отметки UID сохранены — старые письма повторно не пришлются."
+    )
+
+
+# ---------------------------------------------------------------------------
 # main menu + /help instruction
 # ---------------------------------------------------------------------------
 
@@ -318,6 +482,13 @@ def build_extra_router():
     r.message(StateFilter(AddSmtp.login))(wiz_smtp_login)
     r.message(StateFilter(AddSmtp.password))(wiz_smtp_password)
 
+    # IMAP (incoming) re-configuration wizard
+    r.message(StateFilter(EditImap.host))(wiz_imap_host)
+    r.message(StateFilter(EditImap.port))(wiz_imap_port)
+    r.message(StateFilter(EditImap.ssl))(wiz_imap_ssl)
+    r.message(StateFilter(EditImap.login))(wiz_imap_login)
+    r.message(StateFilter(EditImap.password))(wiz_imap_password)
+
     # commands
     r.message(Command("smtp"), StateFilter(None))(cmd_smtp)
 
@@ -350,4 +521,5 @@ def build_extra_router():
     # record callbacks (any state)
     r.callback_query(lambda c: c.data and c.data.startswith("src:"))(cb_source)
     r.callback_query(lambda c: c.data and c.data.startswith("mb:smtp:"))(cb_mailbox_smtp)
+    r.callback_query(lambda c: c.data and c.data.startswith("mb:imap:"))(cb_mailbox_imap)
     return r

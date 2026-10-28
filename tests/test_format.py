@@ -97,3 +97,111 @@ def test_message_id_or_hash_deterministic() -> None:
 def test_display_lines() -> None:
     f = format_email(PLAIN)
     assert display_attachment_lines(f) == ""
+
+
+def test_rfc2047_encoded_headers_decoded() -> None:
+    raw = (
+        b"Subject: =?utf-8?q?NetAlertX_Report?=\r\n"
+        b"From: =?utf-8?q?NetAlertX?= <netalertx@mail.internal>\r\n"
+        b"Date: Mon, 09 Feb 2026 11:23:52 +0000\r\n"
+        b"Content-Type: text/plain\r\n\r\nbody"
+    )
+    f = format_email(raw)
+    assert f.subject == "NetAlertX Report", f.subject
+    assert f.from_addr == "NetAlertX <netalertx@mail.internal>", f.from_addr
+    assert "=?" not in f.subject and "=?" not in f.from_addr
+
+
+def test_koi8r_and_kyiv_subject() -> None:
+    import base64
+
+    subject_cyr = "Тест письма".encode("koi8-r")
+    header = "=?koi8-r?B?" + base64.b64encode(subject_cyr).decode() + "?="
+    raw = ("Subject: " + header + "\r\nFrom: a@x\r\n\r\nbody").encode("ascii")
+    f = format_email(raw)
+    assert f.subject == "Тест письма", f.subject
+
+
+def test_body_charset_koi8r_no_declared() -> None:
+    """Body in KOI8-R without a charset header must decode cleanly."""
+    body = "Пистер Владислав Николаевич\nТестовый контур".encode("koi8-r")
+    raw = b"From: a@x\r\nSubject: t\r\nContent-Type: text/plain\r\n\r\n" + body
+    f = format_email(raw)
+    assert "Пистер Владислав Николаевич" in f.body, f.body
+    assert "Тестовый контур" in f.body, f.body
+
+
+def test_body_charset_cp1251_no_declared() -> None:
+    body = "Светлое место\nТестовый контур".encode("cp1251")
+    raw = b"From: a@x\r\nSubject: t\r\nContent-Type: text/plain\r\n\r\n" + body
+    f = format_email(raw)
+    assert "Светлое место" in f.body, f.body
+    assert "Тестовый контур" in f.body, f.body
+
+
+def test_body_charset_utf8_no_declared() -> None:
+    """Valid UTF-8 with no declared charset must decode as utf-8, not koi8/cp1251."""
+    body = "Привет, мир\nТестовый контур".encode("utf-8")
+    raw = b"From: a@x\r\nSubject: t\r\nContent-Type: text/plain\r\n\r\n" + body
+    f = format_email(raw)
+    assert "Привет, мир" in f.body, f.body
+    assert "Тестовый контур" in f.body, f.body
+
+
+def test_body_charset_declared_is_respected() -> None:
+    """A declared charset that decodes the bytes is used verbatim."""
+    body = "Заявленный charset".encode("cp1251")
+    raw = (
+        b"From: a@x\r\nSubject: t\r\n"
+        b"Content-Type: text/plain; charset=windows-1251\r\n\r\n"
+        + body
+    )
+    f = format_email(raw)
+    assert "Заявленный charset" in f.body, f.body
+
+
+def test_forwarding_chain_multi_hop() -> None:
+    """A forwarded/bounced mail (author -> mid -> final) is reconstructed in order.
+
+    Received headers stack newest-on-top in real mail: the LAST header line is
+    the EARLIEST hop.  Chain must read author (oldest sender) -> ... -> final
+    (newest recipient).
+    """
+    raw = (
+        b"From: Author <author@gmail.com>\r\n"
+        b"To: final@dest.ru\r\n"
+        b"X-Yandex-Fwd: 2\r\n"
+        b"Subject: fwd\r\n"
+        b"Date: Thu, 22 Oct 2026 17:49:27 +0300\r\n"
+        # newest hop first (as in real Received header order)
+        b"Received: from relay-x for <final@dest.ru>; Thu, 22 Oct 2026 17:49:56 +0300\r\n"
+        b"Received: from relay-y for <mid@yandex.ru>; Thu, 22 Oct 2026 17:49:51 +0300\r\n"
+        b"Received: from gmail-x for <author@gmail.com>; Thu, 22 Oct 2026 17:49:27 +0300\r\n"
+        b"Content-Type: text/plain\r\n"
+        b"\r\n"
+        b"body\r\n"
+    )
+    f = format_email(raw)
+    assert (
+        f.forwarding
+        == "author@gmail.com → mid@yandex.ru → final@dest.ru"
+    ), f.forwarding
+
+
+def test_forwarding_direct_mail_shows_nothing() -> None:
+    """author -> single recipient is direct mail, NOT a forward."""
+    f = format_email(PLAIN)
+    assert f.forwarding == ""
+
+
+def test_forwarding_case_and_repeats_deduped() -> None:
+    raw = (
+        b"From: a@x\r\n"
+        b"Received: from 1 for <final@Dest.RU>; t\r\n"
+        b"Received: from 2 for <FINAL@dest.ru>; t\r\n"
+        b"Received: from 3 for <mid@hop>; t\r\n"
+        b"body"
+    )
+    f = format_email(raw)
+    assert f.forwarding.count("final@dest.ru") == 1, f.forwarding
+    assert f.forwarding == "a@x → mid@hop → final@dest.ru", f.forwarding

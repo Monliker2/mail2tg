@@ -25,5 +25,11 @@ class AddSmtp(StatesGroup):
     password = State()
 
 
-class ReplyText(StatesGroup):
-    text = State()
+class EditImap(StatesGroup):
+    """Reconfigure an EXISTING mailbox's incoming (IMAP) settings."""
+    host = State()
+    port = State()
+    ssl = State()
+    login = State()
+    password = State()
+

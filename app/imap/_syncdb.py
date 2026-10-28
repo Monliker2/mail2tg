@@ -93,11 +93,12 @@ def _load(mailbox_id: int):
         }
 
 
-def poll_once(mailbox_id: int) -> tuple[str, int, list[tuple[int, bytes]]] | None:
-    """Load account + fetch new raw messages. Returns (status, high_uid, msgs).
+def poll_once(mailbox_id: int) -> tuple[str, int, list] | None:
+    """Load account + fetch new messages (size-guarded FetchItems).
 
-    `high_uid` is the HIGHEST UID in the batch when msgs is non-empty.
-    None if the mailbox row is gone.
+    Returns (status, high_uid, items) where items are
+    ``app.imap.manager.FetchItem`` objects.  ``high_uid`` is the HIGHEST UID
+    in the batch when items is non-empty.  None if the mailbox row is gone.
     """
     data = _load(mailbox_id)
     if data is None:
@@ -129,7 +130,7 @@ def poll_once(mailbox_id: int) -> tuple[str, int, list[tuple[int, bytes]]] | Non
 
     messages = fetch_new_messages(account, since)
     if messages:
-        hi = max(uid for uid, _ in messages)
+        hi = max(m.uid for m in messages)
         return "active", hi, messages
     return "active", since, []
 

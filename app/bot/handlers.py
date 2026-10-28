@@ -23,7 +23,12 @@ from app.crypto import encrypt_secret
 from app.db.database import get_session_factory
 from app.db.models import Mailbox, Route, User
 from app.imap._syncdb import set_status
-from app.imap.manager import ImapAuthError, ImapConnError, test_connection
+from app.imap.manager import (
+    ImapAuthError,
+    ImapConnError,
+    highest_uid_for,
+    test_connection,
+)
 
 log = logging.getLogger(__name__)
 
@@ -54,15 +59,21 @@ async def cmd_mailbox(message: Message, state: FSMContext) -> None:
         from app.bot.handlers_extras import cmd_mailbox_smtp
 
         await cmd_mailbox_smtp(message, state, parts[1:] if len(parts) > 1 else [])
+    elif sub == "imap":
+        from app.bot.handlers_extras import cmd_mailbox_imap
+
+        await cmd_mailbox_imap(message, state, parts[1:] if len(parts) > 1 else [])
     else:
         await message.answer(
-            "подкоманды: `add · list · del <id> · stop <id> · start <id> · smtp <id>`",
+            "подкоманды: `add · list · del <id> · stop <id> · start <id> · imap <id> · smtp <id>`",
             parse_mode="Markdown",
         )
 
 
-async def wizard_start(message: Message, state: FSMContext) -> None:
-    tg = message.from_user.id
+async def wizard_start(message: Message, state: FSMContext, owner_tg: int | None = None) -> None:
+    """``owner_tg``: для inline-кнопок владелец = ``query.from_user.id`` (нажавший),
+    а НЕ ``message.from_user.id`` (у inline-сообщений это сам бот)."""
+    tg = owner_tg if owner_tg is not None else message.from_user.id
     factory = get_session_factory()
     async with factory() as session:
         q1 = await gates.can_add_mailbox(session, tg)
@@ -233,6 +244,9 @@ async def wiz_password(message: Message, state: FSMContext) -> None:
 
     def _test() -> tuple[bool, str]:
         try:
+            from app.security import mailhost
+
+            mailhost.check_mail_host(host, int(port))
             test_connection(host, port, use_ssl, imap_user, pw)
             return True, "ok"
         except ImapAuthError as e:
@@ -241,11 +255,28 @@ async def wiz_password(message: Message, state: FSMContext) -> None:
             return False, f"соединение: {e}"
         except TimeoutError:
             return False, "таймаут подключения"
+        except Exception as e:  # noqa: BLE001
+            return False, str(e)[:240]
 
     ok, reason = await loop.run_in_executor(None, _test)
     if not ok:
         await message.answer(f"❌ Подключение не удалось\n{reason}")
         return
+
+    # Watermark at onboarding: only NEW mail from this moment on.
+    # Best-effort: if it fails, still add the box with uid watermark 0.
+    try:
+        start_uid = await loop.run_in_executor(
+            None, lambda: highest_uid_for(host, port, use_ssl, imap_user, pw)
+        )
+    except Exception as e:  # noqa: BLE001 — watermark is optional
+        log.warning("watermark failed for %s (uid=0): %s", imap_user, e)
+        start_uid = 0
+    if start_uid:
+        await message.answer(
+            f"🕓 Старые письма не буду пересылать — только новые, "
+            f"с сейчас (в INBOX было {start_uid})."
+        )
 
     factory = get_session_factory()
     async with factory() as session:
@@ -260,6 +291,7 @@ async def wiz_password(message: Message, state: FSMContext) -> None:
             imap_user=imap_user,
             pass_encrypted=encrypt_secret(pw),
             status="pending" if approval else "active",
+            last_seen_uid=start_uid or 0,
         )
         session.add(mb)
         await session.flush()
@@ -284,8 +316,8 @@ async def wiz_password(message: Message, state: FSMContext) -> None:
         )
 
 
-async def list_mailboxes(message: Message) -> None:
-    tg = message.from_user.id
+async def list_mailboxes(message: Message, owner_tg: int | None = None) -> None:
+    tg = owner_tg if owner_tg is not None else message.from_user.id
     async with get_session_factory()() as session:
         rows = (
             await session.execute(
@@ -293,7 +325,12 @@ async def list_mailboxes(message: Message) -> None:
             )
         ).scalars().all()
         if not rows:
-            await message.answer("Ящиков пока нет. /mailbox add")
+            from app.bot.handlers_extras import main_menu_kb
+
+            await message.answer(
+                "Ящиков пока нет.\nНажми «➕ Подключить почту», чтобы добавить первый.",
+                reply_markup=main_menu_kb(),
+            )
             return
         limit = await gates.effective_user_limit(session, tg)
     from app.bot.ui import mailbox_smtp_kb
@@ -301,16 +338,20 @@ async def list_mailboxes(message: Message) -> None:
     icons = {"pending": "⏳", "active": "🟢", "error": "🔴", "stopped": "⚪"}
     lines = []
     for r in rows:
-        line = f"{icons.get(r.status, '•')} #{r.id} — **{html.escape(r.name)}** — {r.status}"
+        smtp = "✉️ SMTP ✓" if r.smtp_host else "✉️ без SMTP"
+        line = f"{icons.get(r.status, '•')} #{r.id} — **{html.escape(r.name)}** — {r.status} · {smtp}"
         if r.last_error:
             line += f"\n     ↳ {str(r.last_error)[:160]}"
         lines.append(line)
     await message.answer(
-        "📬 Мои ящики:\n" + "\n".join(lines) + f"\n\nлимит ящиков: {limit}",
+        "📬 Мои ящики:\n" + "\n".join(lines) + f"\n\nлимит ящиков: {limit}"
+        "\nЧтобы ответить на письмо — свайпни его влево (reply). Работает там, где стоит «SMTP ✓».",
         parse_mode="Markdown",
     )
     for r in rows:
-        await message.answer(f"#{r.id} — {html.escape(r.name)}", reply_markup=mailbox_smtp_kb(r.id))
+        await message.answer(
+            f"#{r.id} — {html.escape(r.name)}", reply_markup=mailbox_smtp_kb(r.id)
+        )
 
 
 async def mailbox_del(message: Message, rest: list[str]) -> None:
@@ -426,17 +467,10 @@ async def cmd_cancel(message: Message, state: FSMContext) -> None:
 # ---------------------------------------------------------------------------
 
 async def cmd_help(message: Message) -> None:
-    await message.answer(
-        "📖 **mail2tg** — пересылка входящих IMAP-писем в Telegram.\n\n"
-        "• `/mailbox add` — подключить ящик (хост, порт, ssl, логин, пароль)\n"
-        "• `/mailbox list · del <id> · stop <id> · start <id>`\n"
-        "• `/route add <id>` — из чата/группы: принимать письма ящика сюда\n"
-        "• `/route list` — куда сейчас уходят письма\n"
-        "• `/cancel` — отменить подключеbние\n\n"
-        "Вложения до 50 МБ присылаются файлом. Письма больше — пропускаются "
-        "с уведомлением (лимит Telegram API).\n"
-        "В админке (web) — лимиты, approval, статусы, логи."
-    )
+    from app.bot.handlers_extras import help_text
+    from app.bot.ui import reply_menu_kb
+
+    await message.answer(help_text(), parse_mode="HTML", reply_markup=reply_menu_kb())
 
 
 # ---------------------------------------------------------------------------

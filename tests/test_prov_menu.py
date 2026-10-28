@@ -75,6 +75,20 @@ def test_prov_menu_prefills_and_cancels(tmp_path) -> None:
     async def run() -> None:
         await init_db()
         await seed_defaults()
+        # The gate treats the admin-panel DB setting as the authority over the
+        # static env default; lift the global cap in the DB so this user can
+        # add a mailbox regardless of delivery mailboxes other tests created.
+        from sqlalchemy import select as _sel
+
+        from app.db.models import Setting
+
+        async with get_session_factory()() as s:
+            row = (await s.execute(_sel(Setting).where(Setting.key == "global_max_mailboxes"))).scalar_one_or_none()
+            if row is None:
+                s.add(Setting(key="global_max_mailboxes", value="1000"))
+            else:
+                row.value = "1000"
+            await s.commit()
         async with get_session_factory()() as s:
             u = User(tg_id=TG, status="active", per_user_max_mailboxes=2)
             s.add(u)

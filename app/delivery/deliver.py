@@ -53,28 +53,35 @@ async def deliver_message(
     *,
     text_sender: SenderFn,
     file_sender: FileSenderFn,
+    oversize: bool = False,
+    msg_size: int = 0,
 ) -> DeliveryReport:
     settings = get_settings()
     report = DeliveryReport()
+    # Authoritative total size (prefer RFC822.SIZE the worker already knew,
+    # else the in-memory length).
+    total = msg_size or len(raw)
 
-    # ---- 1. oversize guard (TOTAL payload) ----
-    if len(raw) > settings.ATTACHMENT_MAX_BYTES:
+    # ---- 1. oversize guard: explicit flag OR length over Telegram limit ----
+    if oversize or total > settings.ATTACHMENT_MAX_BYTES:
         fmt = _cheap_header(raw)
         mid = message_id_or_hash(fmt)
-        total_mb = len(raw) / (1024 * 1024)
+        total_mb = total / (1024 * 1024)
         await _fanout_text(
             mailbox_id,
             (
                 f"⚠️ **Письмо пропущено — слишком большое**\n"
                 f"{fmt.subject}\nот: {fmt.from_addr}\n"
                 f"размер: {total_mb:.1f} МБ "
-                f"(лимит пересылки {settings.attachment_max_mb} МБ — ограничение Telegram)"
+                f"(лимиты: {settings.ATTACHMENT_MAX_BYTES // (1024 * 1024)} МБ/вложение, "
+                f"{settings.MAX_MAIL_BYTE_CAP // (1024 * 1024)} МБ/письмо — "
+                f"скачай его напрямую в ящике)"
             ),
             text_sender,
         )
         if not ledger_exists(mailbox_id, mid):
             record_ledger(
-                mailbox_id, mid, uid, fmt.subject, len(raw), "skipped_oversize"
+                mailbox_id, mid, uid, fmt.subject, total, "skipped_oversize"
             )
         report.skipped_oversize = True
         return report
@@ -95,7 +102,10 @@ async def deliver_message(
         report.errors.append("нет подключённых чатов (routes)")
         return report
 
-    # ---- 4. deliver to each chat ----
+    # ---- 4. archive FIRST (best-effort) → record id powers inline-reply tagging ----
+    rid = await _record_if_enabled(mailbox_id, uid, fmt, raw, chat_ids[0] if chat_ids else 0)
+
+    # ---- 5. deliver to each chat ----
     failures = 0
     for chat_id in chat_ids:
         try:
@@ -105,15 +115,13 @@ async def deliver_message(
                 text_sender=text_sender,
                 file_sender=file_sender,
                 settings=settings,
+                record_id=rid,
             )
             report.delivered += 1
         except Exception as e:
             log.exception("delivery to chat %s failed", chat_id)
             report.errors.append(f"chat {chat_id}: {e}")
             failures += 1
-
-    # ---- 4b. best-effort archival (powers /reply <id>, /source <id>) ----
-    await _record_if_enabled(mailbox_id, uid, fmt, raw, chat_ids[0] if chat_ids else 0)
 
     # ---- 5. ledger: success only → failures retry next cycle ----
     if failures < len(chat_ids):
@@ -143,8 +151,12 @@ async def deliver_message(
 
 async def _record_if_enabled(
     mailbox_id: int, uid: int, fmt, raw: bytes, chat_id: int
-) -> None:
-    """Archive the raw .eml + metadata. Never raises (best-effort)."""
+) -> int | None:
+    """Archive the raw .eml + metadata. Never raises (best-effort).
+
+    Returns the record id (powers inline-reply tagging / `/reply` /source)
+    or None when archival is skipped/fails.
+    """
     try:
         from sqlalchemy import select
 
@@ -158,7 +170,7 @@ async def _record_if_enabled(
                 s.execute(select(Mailbox.user_id).where(Mailbox.id == mailbox_id))
             ).scalar_one_or_none()
         if owner is None:
-            return
+            return None
         mid = message_id_or_hash(fmt)
         rid = await records.record_delivery(
             mailbox_id=mailbox_id,
@@ -173,8 +185,10 @@ async def _record_if_enabled(
             chat_id=chat_id,
         )
         log.info("archived mb=%s mid=%s → record %s", mailbox_id, mid[:24], rid)
+        return rid
     except Exception:
         log.exception("archival step failed mb=%s", mailbox_id)
+        return None
 
 
 def _route_chat_ids(mailbox_id: int) -> list[int]:
@@ -199,6 +213,64 @@ async def _fanout_text(mailbox_id: int, text: str, text_sender: SenderFn) -> Non
             await text_sender(chat_id, text)
 
 
+def _combine_messages(parts: list[str], limit: int) -> list[str]:
+    """Join small parts (header + body chunks + notes) into as few
+    messages as possible, breaking on newlines, capped at *limit*."""
+    out: list[str] = []
+    buf = ""
+    for part in parts:
+        candidate = buf + ("\n\n" if buf else "") + part
+        if len(candidate) <= limit:
+            buf = candidate
+            continue
+        if buf:
+            out.append(buf)
+            buf = ""
+        # oversized single part → hard-split
+        while len(part) > limit:
+            cut = part[:limit]
+            nl = cut.rfind("\n")
+            if nl > limit // 2:
+                cut = part[:nl]
+            out.append(cut)
+            part = part[len(cut):].lstrip("\n")
+        buf = part
+    if buf:
+        out.append(buf)
+    return [c for c in out if c]
+
+
+def _mail_action_kb(record_id: int):
+    """Inline «Исходник» button for one delivered email.
+
+    Reply on purpose has NO button: answering is done by replying (swipe left)
+    to the mail message — the bot reads the record tag from the quoted message.
+    """
+    try:
+        from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+    except Exception:  # noqa: BLE001 — test context without aiogram
+        return None
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📄 Исходник", callback_data=f"src:{record_id}"),
+            ]
+        ]
+    )
+
+
+async def _send_text_maybe_kb(text_sender, chat_id: int, text: str, kb) -> None:
+    """Send text, attaching the keyboard where the sender supports it."""
+    if kb is None:
+        await text_sender(chat_id, text)
+        return
+    try:
+        await text_sender(chat_id, text, kb)
+    except TypeError:
+        # 2-arg sender (tests/stubs) — no keyboard, text still goes through.
+        await text_sender(chat_id, text)
+
+
 async def _deliver_one(
     *,
     chat_id: int,
@@ -206,36 +278,49 @@ async def _deliver_one(
     text_sender: SenderFn,
     file_sender: FileSenderFn,
     settings,
+    record_id: int | None = None,
 ) -> None:
-    # header + first body chunk
-    lines = [f"📩 **{fmt.subject}**"]
+    limit = int(settings.MESSAGE_CHUNK_CHARS or 4000)
+    kb = _mail_action_kb(record_id) if record_id is not None else None
+
+    # ---- header + body in as few messages as possible (ideally one) ----
+    header_lines = [f"📩 **{fmt.subject}**"]
     if fmt.from_addr:
-        lines.append(f"от: {fmt.from_addr}")
+        header_lines.append(f"от: {fmt.from_addr}")
+    if fmt.forwarding:
+        header_lines.append(f"⤵ пересылка: {fmt.forwarding}")
     if fmt.date_display:
-        lines.append(fmt.date_display[:40])
-    first = "\n".join(lines)[:4096]
-    await text_sender(chat_id, first)
+        header_lines.append(fmt.date_display[:40])
+    if record_id is not None:
+        # hidden-from-eye-but-not-from-text record tag: quoting THIS message
+        # lets the inline-reply router find the email (see app/bot/inline_reply.py)
+        header_lines.append(f"\u200dmail2tg:{record_id}")
+    header = "\n".join(header_lines)
 
-    chunks = fmt.split_body(settings.MESSAGE_CHUNK_CHARS)
-    if chunks:
-        for c in chunks:
-            await text_sender(chat_id, c)
-    else:
-        if fmt.html_body:
-            await text_sender(chat_id, "(тело письма — HTML, см. кнопки/вложение)")
-        else:
-            await text_sender(chat_id, "(письмо без текста)")
+    body = (fmt.body or "").strip()
+    if not body:
+        body = "(письмо без текста" + (", см. кнопки/вложение" if fmt.html_body else "") + ")"
+    # Split on paragraph/line boundaries — a hard slice at `limit` can cut a
+    # code fence or a [label](url) link mid-token and break its formatting.
+    from app.mail.format import split_into_chunks
+    body_parts = split_into_chunks(body, limit) if len(body) > limit else [body]
 
+    # header sticks to the FIRST body chunk — never its own message
+    first = header + "\n\n" + body_parts[0]
+    parts = [first]
+    parts.extend(body_parts[1:])
+
+    # ---- attachments first (files + summary line built after) ----
+    notes: list[str] = []
     attachments = fmt.attachments
     if attachments:
         ok, skipped = 0, 0
         for a in attachments:
             if a.size > settings.ATTACHMENT_MAX_BYTES:
-                await text_sender(
-                    chat_id,
+                notes.append(
                     f"⚠️ вложение `{a.sanitized_filename()}` — "
                     f"{a.size // (1024 * 1024)} МБ, пропущено "
-                    f"(лимит {settings.attachment_max_mb} МБ)",
+                    f"(лимит {settings.attachment_max_mb} МБ — скачай в ящике)"
                 )
                 skipped += 1
                 continue
@@ -248,8 +333,14 @@ async def _deliver_one(
                     a.sanitized_filename(), chat_id, e,
                 )
                 skipped += 1
-        await text_sender(chat_id, f"📎 вложений: {len(attachments)} " 
-                                   f"(отправлено {ok}{', пропущено ' + str(skipped) if skipped else ''})")
+        suffix = ", пропущено {}".format(skipped) if skipped else ""
+        notes.append(f"📎 вложений: {len(attachments)} (отправлено {ok}{suffix})")
+
+    if notes:
+        parts.append("\n".join(notes))
+    combined = _combine_messages(parts, limit)
+    for i, m in enumerate(combined):
+        await _send_text_maybe_kb(text_sender, chat_id, m, kb if i == 0 else None)
 
 
 def _cheap_header(raw: bytes) -> FormattedMessage:
@@ -259,8 +350,8 @@ def _cheap_header(raw: bytes) -> FormattedMessage:
 
         msg = email.message_from_bytes(raw)
         return FormattedMessage(
-            subject=(msg.get("Subject") or "(no subject)").strip()[:300],
-            from_addr=str(msg.get("From") or "").strip(),
+            subject=_decode_header(msg.get("Subject")) or "(no subject)",
+            from_addr=_decode_header(msg.get("From")),
             to_addrs="",
             date_display=str(msg.get("Date") or ""),
             body="",
