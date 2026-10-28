@@ -30,6 +30,10 @@ class User(Base):
     status: Mapped[str] = mapped_column(String(16), default="active")  # active|banned
     # Per-user mailbox limit override (admin panel). NULL = use global default.
     per_user_max_mailboxes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Per-user SMTP reply switch (admin panel): NULL = follow the global
+    # switch; False = replies denied for this user unconditionally;
+    # True = allowed even if the global switch is off.
+    smtp_allowed: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
     mailboxes: Mapped[list[Mailbox]] = relationship(

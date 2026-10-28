@@ -118,6 +118,17 @@ def _rebuild_users_if_legacy(conn: sqlite3.Connection) -> None:
         log.info("mail2tg migrate: users rebuilt, %d rows kept", got)
 
 
+def _ensure_user_columns(conn: sqlite3.Connection) -> None:
+    """Add missing users columns (idempotent ADD COLUMN, SQLite >= 3.12)."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
+    for col, ddl in (
+        ("smtp_allowed", "ALTER TABLE users ADD COLUMN smtp_allowed BOOLEAN"),
+    ):
+        if col not in cols:
+            conn.execute(ddl)
+            log.info("mail2tg migrate: added users.%s", col)
+
+
 def _run(path: str) -> None:
     """Destructive cleanup on a stdlib connection, FK enforcement toggled.
 
@@ -135,6 +146,7 @@ def _run(path: str) -> None:
             _drop_table_if(conn, t)
         if _has_table(conn, "users"):
             _rebuild_users_if_legacy(conn)
+            _ensure_user_columns(conn)
         log.info(
             "mail2tg migrate: users schema now: %s",
             ",".join(r[1] for r in conn.execute("PRAGMA table_info(users)")),

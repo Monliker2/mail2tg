@@ -194,6 +194,7 @@ def create_admin_app() -> FastAPI:  # type: ignore[name-defined]
         tg_id: int = Form(...),
         action: str = Form(...),
         limit: int | None = Form(None),
+        smtp: str | None = Form(None),  # on | off | global
     ) -> Response:
         if not _admin(request):
             return RedirectResponse("/admin/login", status_code=302)
@@ -215,6 +216,15 @@ def create_admin_app() -> FastAPI:  # type: ignore[name-defined]
                     u.per_user_max_mailboxes = min(int(limit), 1000)
                 else:
                     u.per_user_max_mailboxes = None  # back to global default
+            elif action == "smtp":
+                # Three-state switch: on / off (this user) / global (follow the
+                # global setting).
+                if smtp == "on":
+                    u.smtp_allowed = True
+                elif smtp == "off":
+                    u.smtp_allowed = False
+                else:
+                    u.smtp_allowed = None  # NULL = follow global
             await session.commit()
 
         if mbs:
@@ -255,7 +265,7 @@ def create_admin_app() -> FastAPI:  # type: ignore[name-defined]
         if not _admin(request):
             return RedirectResponse("/admin/login", status_code=302)
 
-        if action in ("approve", "reject", "stop", "start"):
+        if action in ("approve", "reject", "stop", "start", "delete"):
             from app.bot import runtime
 
             if action == "approve":
@@ -278,14 +288,16 @@ def create_admin_app() -> FastAPI:  # type: ignore[name-defined]
                 set_status(id, "active")
                 if runtime.app is not None:
                     runtime.app.pool.start(id)
-        elif action == "delete":
-            if runtime.app is not None:
-                await runtime.app.pool.stop(id)
-            async with get_session_factory()() as s:
-                mb = await s.get(Mailbox, id)
-                if mb:
-                    await s.delete(mb)
-                    await s.commit()
+            elif action == "delete":
+                # Stop the worker (runtime already imported above — the old
+                # 500 was an UnboundLocalError here when it wasn't).
+                if runtime.app is not None:
+                    await runtime.app.pool.stop(id)
+                async with get_session_factory()() as s:
+                    mb = await s.get(Mailbox, id)
+                    if mb:
+                        await s.delete(mb)
+                        await s.commit()
         return RedirectResponse("/admin/mailboxes", status_code=302)
 
     # ---- settings ----

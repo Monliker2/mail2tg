@@ -2,15 +2,18 @@
 {% block title %}Юзеры · mail2tg{% endblock %}
 {% block content %}
 <h1>Юзеры</h1>
-<p class="muted">Лимит — ящиков на юзера (override глобального). Забан = все его воркеры остановлены.</p>
+<p class="muted">Лимит — ящиков на юзера (override глобального). Забан = все его воркеры остановлены. SMTP — исходящие ответы: ✔ включено · ✖ выключено · глоб. = следует глобальному выключателю.</p>
 <table>
-<tr><th>tg_id</th><th>Статус</th><th>Ящики</th><th>Лимит</th><th>Действия</th></tr>
+<tr><th>tg_id</th><th>Статус</th><th>Ящики</th><th>Лимит</th><th>SMTP</th><th>Действия</th></tr>
 {% for u in users %}
 <tr>
   <td>{{ u.tg_id }}</td>
   <td class="{{ 'err' if u.status == 'banned' else 'ok' }}">{{ u.status }}</td>
   <td>{{ u._box_count }}</td>
   <td>{{ u.per_user_max_mailboxes if u.per_user_max_mailboxes is not none else "default" }}</td>
+  <td class="{{ 'ok' if u.smtp_allowed else ('err' if u.smtp_allowed is false else 'muted') }}">
+    {{ '✔ вкл' if u.smtp_allowed else ('✖ выкл' if u.smtp_allowed is false else 'глоб.') }}
+  </td>
   <td class="actions">
     {% if u.status == 'active' %}
       <form method="post" action="/admin/users/action">
@@ -31,6 +34,28 @@
       <input name="limit" type="number" min="0" max="1000" size="3" value="{{ u.per_user_max_mailboxes or '' }}">
       <button class="ghost">Лимит</button>
     </form>
+    {% if u.smtp_allowed %}
+      <form method="post" action="/admin/users/action">
+        <input type="hidden" name="tg_id" value="{{ u.tg_id }}">
+        <input type="hidden" name="action" value="smtp">
+        <input type="hidden" name="smtp" value="off">
+        <button class="ghost">⛔ SMTP выкл</button>
+      </form>
+    {% elif u.smtp_allowed is false %}
+      <form method="post" action="/admin/users/action">
+        <input type="hidden" name="tg_id" value="{{ u.tg_id }}">
+        <input type="hidden" name="action" value="smtp">
+        <input type="hidden" name="smtp" value="on">
+        <button>📨 SMTP вкл</button>
+      </form>
+    {% else %}
+      <form method="post" action="/admin/users/action">
+        <input type="hidden" name="tg_id" value="{{ u.tg_id }}">
+        <input type="hidden" name="action" value="smtp">
+        <input type="hidden" name="smtp" value="on">
+        <button class="ghost">SMTP вкл</button>
+      </form>
+    {% endif %}
   </td>
 </tr>
 {% endfor %}

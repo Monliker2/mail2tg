@@ -6,7 +6,7 @@
 <tr><th>#</th><th>Имя</th><th>Юзер</th><th>Хост</th><th>Статус</th><th>UID</th><th>Ошибка</th><th>Действия</th></tr>
 {% for mb in mailboxes %}
 <tr>
-  <td>#{mb.id}</td>
+  <td>#{{ mb.id }}</td>
   <td>{{ esc(mb.name) }}</td>
   <td>{{ mb.user_id }}</td>
   <td>{{ esc(mb.host) }}:{{ mb.port }}</td>

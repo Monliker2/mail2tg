@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from app.config import get_settings
 from app.crypto import decrypt_secret_safe
 from app.db.database import get_session_factory
-from app.db.models import EventLog, Mailbox
+from app.db.models import EventLog, Mailbox, User
 from sqlalchemy import select
 from app.outbox.smtp import (
     SmtpAccount,
@@ -52,17 +52,27 @@ async def can_reply(tg_id: int, mailbox_id: int) -> tuple[bool, str]:
     from app.db.models import Setting
 
     enabled = s.SMTP_REPLIES_ENABLED
+    # Per-user override: User.smtp_allowed — NULL = follow the global switch,
+    # False = deny even if global is on, True = allow even if global is off.
+    per_user: bool | None = None  # None = unset → follow global
+    override = False
     try:
         async with get_session_factory()() as session:
             row = (
                 await session.execute(select(Setting).where(Setting.key == "smtp_replies_enabled"))
             ).scalar_one_or_none()
+            urow = (await session.execute(select(User).where(User.tg_id == tg_id))).scalar_one_or_none()
         if row is not None:
             enabled = row.value.strip().lower() in ("1", "true", "yes", "on")
+        if urow is not None and urow.smtp_allowed is not None:
+            per_user = bool(urow.smtp_allowed)
+            override = True
     except Exception:  # noqa: BLE001
         pass  # keep env default
-    if not enabled:
-        return False, "ответы по SMTP выключены администратором"
+    if per_user is None:
+        per_user = enabled
+    if not per_user:
+        return False, "ответы по SMTP выключены" + (" для тебя лично" if override else "") + " администратором"
     async with get_session_factory()() as session:
         mb = await session.get(Mailbox, mailbox_id)
         if mb is None:
