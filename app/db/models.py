@@ -79,6 +79,9 @@ class Mailbox(Base):
     delivered: Mapped[list[Delivered]] = relationship(
         back_populates="mailbox", cascade="all, delete-orphan"
     )
+    delivery_records: Mapped[list["DeliveryRecord"]] = relationship(
+        back_populates="mailbox", cascade="all, delete-orphan"
+    )
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"<Mailbox id={self.id} {self.name}@{self.host} {self.status}>"
@@ -175,6 +178,8 @@ class DeliveryRecord(Base):
     # filesystem path to the saved raw .eml (empty = not stored)
     eml_path: Mapped[str] = mapped_column(String(512), default="")
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+    mailbox: Mapped[Mailbox] = relationship(back_populates="delivery_records")
 
 
 class EventLog(Base):
