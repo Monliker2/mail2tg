@@ -1,0 +1,34 @@
+name: mail2tg-tests
+services:
+  mail:
+    image: greenmail/standalone:2.1.13
+    environment:
+      GREENMAIL_OPTS: >-
+        -Dgreenmail.setup.test.smtp
+        -Dgreenmail.setup.test.imap
+        -Dgreenmail.hostname=0.0.0.0
+        -Dgreenmail.users=recipient:password@localhost
+        -Dgreenmail.users.login=email
+    # GreenMail test SMTP=3025, test IMAP=3143. No host ports are exposed.
+    expose:
+      - "3025"
+      - "3143"
+  tests:
+    build:
+      context: .
+      dockerfile: Dockerfile.test
+    depends_on:
+      mail:
+        condition: service_started
+    environment:
+      MAIL_TEST_HOST: mail
+      MAIL_TEST_SMTP_PORT: "3025"
+      MAIL_TEST_IMAP_PORT: "3143"
+      MAIL_TEST_USER: recipient@localhost
+      MAIL_TEST_PASSWORD: password
+      BOT_TOKEN: ""
+      ENCRYPTION_KEY: "test-only-passphrase-never-use-in-production"
+      ADMIN_TG_IDS: "12345"
+      APPROVAL_REQUIRED: "true"
+      DB_PATH: /tmp/mail2tg-tests.sqlite3
+    command: ["pytest", "-q", "tests"]

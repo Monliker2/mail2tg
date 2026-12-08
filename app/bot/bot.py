@@ -1,8 +1,7 @@
 """Bot-level setup: access middleware + base router (/start, /fallback).
 
-The command router (mailbox, route, admin, …) lives in `app.bot.handlers`
-and is included by `app.main`. This module owns cross-cutting concerns:
-making sure the calling user is upserted and not banned on every update.
+The command router lives in `app.bot.handlers`; this module ensures users
+are registered and banned users are blocked on incoming updates.
 """
 from __future__ import annotations
 
@@ -30,7 +29,8 @@ async def _upsert_user(tg_id: int) -> User | None:
         ).scalar_one_or_none()
         if user is None:
             s = get_settings()
-            user = User(tg_id=tg_id, is_admin=tg_id in s.admin_tg_id_set)
+            # ADMIN_TG_IDS is a set[str], whereas Telegram IDs are int.
+            user = User(tg_id=tg_id, is_admin=str(tg_id) in s.admin_tg_id_set)
             session.add(user)
             await session.commit()
             await session.refresh(user)
@@ -38,7 +38,7 @@ async def _upsert_user(tg_id: int) -> User | None:
 
 
 async def ensure_user(tg_id: int) -> User | None:
-    """Public helper (used by admin + tests) to make sure the row exists."""
+    """Public helper (used by admin and tests) to ensure a user row exists."""
     return await _upsert_user(tg_id)
 
 
