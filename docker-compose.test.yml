@@ -31,4 +31,6 @@ services:
       ADMIN_TG_IDS: "12345"
       APPROVAL_REQUIRED: "true"
       DB_PATH: /tmp/mail2tg-tests.sqlite3
+      # CI passes -m integration; local users get the complete suite by default.
+      PYTEST_ADDOPTS: ${PYTEST_ADDOPTS:-}
     command: ["pytest", "-q", "tests"]

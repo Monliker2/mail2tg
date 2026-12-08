@@ -12,6 +12,9 @@ from app.db.models import Mailbox, Route, User
 from app import gates
 
 
+pytestmark = pytest.mark.integration
+
+
 @pytest.mark.asyncio
 async def test_first_start_registers_user_once(test_db):
     user1 = await ensure_user(70001)
