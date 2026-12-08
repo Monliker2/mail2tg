@@ -20,9 +20,9 @@ class FakeBot(Bot):
         return None
 
 
-def make_callback(bot: FakeBot, mid: int, presser: int) -> CallbackQuery:
+def make_callback(bot: FakeBot, mid: int, presser: int, thread_id: int | None = None) -> CallbackQuery:
     chat = Chat(id=CHAT, type="private", title="Home")
-    msg = Message(message_id=1, text="", date=0, chat=chat)
+    msg = Message(message_id=1, text="", date=0, chat=chat, message_thread_id=thread_id, is_topic_message=thread_id is not None)
     cb = CallbackQuery(
         id="1",
         from_user=User(id=presser, is_bot=False, first_name="T"),
@@ -81,6 +81,16 @@ def test_rt_addchat() -> None:
                 select(Route.id).where(Route.mailbox_id == MB, Route.chat_id == CHAT)
             )).all())
         assert n == 1
+
+        # Reconnect an existing group route from a topic: update, don't duplicate.
+        topic_cb = make_callback(bot, MB, TG, thread_id=42)
+        await cb_rt_addchat(topic_cb)
+        async with get_session_factory()() as s:
+            updated = (await s.execute(
+                select(Route).where(Route.mailbox_id == MB, Route.chat_id == CHAT)
+            )).scalar_one()
+            assert updated.message_thread_id == 42
+        await cb_rt_addchat(topic_cb)
 
         # foreign mailbox is rejected (no new ack-less path, no route row)
         async with get_session_factory()() as s:

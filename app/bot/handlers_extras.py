@@ -49,6 +49,7 @@ async def _send_eml(message: Message, rec, data: bytes) -> None:
         await bot.send_document(
             message.chat.id,
             document=BufferedInputFile(data, filename=name),
+            message_thread_id=message.message_thread_id,
         )
         sent = True
     except Exception as e:  # noqa: BLE001

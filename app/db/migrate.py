@@ -147,6 +147,18 @@ def _run(path: str) -> None:
         if _has_table(conn, "users"):
             _rebuild_users_if_legacy(conn)
             _ensure_user_columns(conn)
+        if _has_table(conn, "delivery_records"):
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(delivery_records)")}
+            if "folder" not in cols:
+                conn.execute("ALTER TABLE delivery_records ADD COLUMN folder VARCHAR(512)")
+        if _has_table(conn, "mailbox_folders"):
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(mailbox_folders)")}
+            if "last_error" not in cols:
+                conn.execute("ALTER TABLE mailbox_folders ADD COLUMN last_error TEXT")
+        if _has_table(conn, "routes"):
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(routes)")}
+            if "message_thread_id" not in cols:
+                conn.execute("ALTER TABLE routes ADD COLUMN message_thread_id INTEGER")
         log.info(
             "mail2tg migrate: users schema now: %s",
             ",".join(r[1] for r in conn.execute("PRAGMA table_info(users)")),

@@ -81,7 +81,7 @@ def smtp_delete_confirm_kb(mid: int) -> InlineKeyboardMarkup:
     )
 
 
-def routes_kb(items: list[dict], chat_id: int | None = None) -> InlineKeyboardMarkup:
+def routes_kb(items: list[dict], chat_id: int | None = None, message_thread_id: int | None = None) -> InlineKeyboardMarkup:
     """Per-route remove buttons. ``items`` rows:
     {"route_id","mailbox_id","mailbox_name","status","chat_id","route_label"}."""
     kb: list[list[InlineKeyboardButton]] = []
@@ -90,6 +90,8 @@ def routes_kb(items: list[dict], chat_id: int | None = None) -> InlineKeyboardMa
         icon = STATUS_ICON.get(it.get("status", ""), "•")
         lab = str(it.get("route_label") or "").strip()
         chat = f"{lab[:22]} ({it['chat_id']})" if lab else str(it["chat_id"])
+        if it.get("message_thread_id"):
+            chat = f"топик {it['message_thread_id']} · {chat}"
         mb_label = f"#{it['mailbox_id']} · {str(it.get('mailbox_name') or '?')[:14]}"
         kb.append(
             [
@@ -103,7 +105,7 @@ def routes_kb(items: list[dict], chat_id: int | None = None) -> InlineKeyboardMa
         if (
             chat_id is not None
             and mid not in _seen
-            and int(it["chat_id"]) != int(chat_id)
+            and (int(it["chat_id"]) != int(chat_id) or it.get("message_thread_id") != message_thread_id)
         ):
             kb.append(
                 [InlineKeyboardButton(
@@ -187,6 +189,7 @@ def mailbox_card_kb(mid: int, *, status: str, has_smtp: bool) -> InlineKeyboardM
                 callback_data=f"{'mb:stop' if running else 'mb:start'}:{mid}",
             )
         ],
+        [InlineKeyboardButton(text="📂 Папки для пересылки", callback_data=f"folders:open:{mid}:0")],
         [InlineKeyboardButton(text="📥 IMAP: перенастроить (входящие)", callback_data=f"mb:imap:{mid}")],
     ]
     if has_smtp:

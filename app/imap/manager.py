@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from imaplib import IMAP4
 
 from imapclient import IMAPClient
 
@@ -21,6 +22,19 @@ class ImapAuthError(Exception):
 
 class ImapConnError(Exception):
     """Raised on transport-level failures (DNS, TLS, refused)."""
+
+
+class ImapFolderError(Exception):
+    """The server rejected selection of one folder (missing or inaccessible)."""
+
+
+def _select_folder(client: IMAPClient, folder: str) -> None:
+    try:
+        client.select_folder(folder, readonly=True)
+    except (IMAP4.abort, OSError) as exc:
+        raise ImapConnError(str(exc)) from exc
+    except IMAP4.error as exc:
+        raise ImapFolderError(f"{folder}: {exc}") from exc
 
 
 @dataclass
@@ -84,7 +98,7 @@ def test_connection(
     )
     client = account.connect(timeout)
     try:
-        client.select_folder(account.folder, readonly=True)
+        _select_folder(client, account.folder)
     finally:
         _safe_logout(client)
 
@@ -117,6 +131,7 @@ class FetchItem:
     raw: bytes
     oversize: bool
     size: int
+    folder: str | None = None
 
 
 def _envelope_headers(account: ImapAccount, uid: str) -> bytes:
@@ -126,7 +141,7 @@ def _envelope_headers(account: ImapAccount, uid: str) -> bytes:
     """
     client = account.connect()
     try:
-        client.select_folder(account.folder, readonly=True)
+        _select_folder(client, account.folder)
         res = client.fetch(str(uid), ["BODY.PEEK[HEADER.FIELDS (Subject From Date Message-ID)]"])
         item = res.get(int(uid)) or res.get(str(uid)) or {}
         for key in (
@@ -169,10 +184,12 @@ def fetch_new_messages(
 
     client = account.connect()
     try:
-        client.select_folder(account.folder, readonly=True)
+        _select_folder(client, account.folder)
         client.use_uid = True
         uid_criteria = f"{since_uid + 1}:*" if since_uid > 0 else "1:*"
-        uids = sorted({int(u) for u in client.search(["UID", uid_criteria])})
+        # N:* may include the last message even when N exceeds its UID.
+        uids = sorted({int(u) for u in client.search(["UID", uid_criteria])
+                       if int(u) > since_uid})
 
         out: list[FetchItem] = []
         running = 0
@@ -242,7 +259,7 @@ def fetch_raw_by_uid(account: ImapAccount, uid: int) -> bytes:
         return b""
     client = account.connect()
     try:
-        client.select_folder(account.folder, readonly=True)
+        _select_folder(client, account.folder)
         client.use_uid = True
         res = client.fetch(str(uid), ["BODY.PEEK[]"])
         item = res.get(uid) or res.get(str(uid)) or {}
@@ -275,7 +292,7 @@ def highest_uid(account: ImapAccount) -> int:
     """Return the highest UID in the folder (0 on empty). Blocking."""
     client = account.connect()
     try:
-        client.select_folder(account.folder, readonly=True)
+        _select_folder(client, account.folder)
         uids = [int(u) for u in client.search(["UID", "1:*"])]
         return max(uids) if uids else 0
     finally:
@@ -287,3 +304,14 @@ def _safe_logout(client: IMAPClient) -> None:
         client.logout()
     except Exception:  # noqa: BLE001 — best-effort on a dead connection
         log.debug("IMAP logout failed (connection likely already closed)")
+
+
+def list_folders(account: ImapAccount) -> list[str]:
+    """Return selectable IMAP folders, preserving their server names."""
+    client = account.connect()
+    try:
+        return sorted({name for flags, delimiter, name in client.list_folders()
+                       if not any((flag.decode() if isinstance(flag, bytes) else flag).lower()
+                                  == "\\noselect" for flag in flags)})
+    finally:
+        _safe_logout(client)

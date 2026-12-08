@@ -73,6 +73,9 @@ class Mailbox(Base):
     last_seen_uid: Mapped[int] = mapped_column(Integer, default=0)
 
     user: Mapped[User] = relationship(back_populates="mailboxes")
+    folders: Mapped[list[MailboxFolder]] = relationship(
+        cascade="all, delete-orphan", back_populates="mailbox"
+    )
     routes: Mapped[list[Route]] = relationship(
         back_populates="mailbox", cascade="all, delete-orphan"
     )
@@ -87,6 +90,19 @@ class Mailbox(Base):
         return f"<Mailbox id={self.id} {self.name}@{self.host} {self.status}>"
 
 
+class MailboxFolder(Base):
+    __tablename__ = "mailbox_folders"
+    __table_args__ = (UniqueConstraint("mailbox_id", "name"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    mailbox_id: Mapped[int] = mapped_column(ForeignKey("mailboxes.id"))
+    name: Mapped[str] = mapped_column(String(512))
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    last_seen_uid: Mapped[int] = mapped_column(Integer, default=0)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    mailbox: Mapped[Mailbox] = relationship(back_populates="folders")
+
+
 class Route(Base):
     """Delivery target: a mailbox can fan out to N chats/groups/channels."""
 
@@ -96,6 +112,7 @@ class Route(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     mailbox_id: Mapped[int] = mapped_column(Integer, ForeignKey("mailboxes.id"))
     chat_id: Mapped[int] = mapped_column(Integer)
+    message_thread_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     label: Mapped[str] = mapped_column(String(120), default="")
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
@@ -173,6 +190,7 @@ class DeliveryRecord(Base):
     body: Mapped[str] = mapped_column(Text, default="")
     chat_id: Mapped[int] = mapped_column(Integer, default=0)
     # sha256 of the raw .eml bytes when stored
+    folder: Mapped[str | None] = mapped_column(String(512), nullable=True)
     raw_hash: Mapped[str] = mapped_column(String(128), default="")
     raw_size: Mapped[int] = mapped_column(Integer, default=0)
     # filesystem path to the saved raw .eml (empty = not stored)

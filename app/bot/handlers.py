@@ -442,13 +442,14 @@ async def cmd_route(message: Message) -> None:
             chat_id = message.chat.id
             exists = (
                 await session.execute(
-                    select(Route.id).where(Route.mailbox_id == mid, Route.chat_id == chat_id)
+                    select(Route).where(Route.mailbox_id == mid, Route.chat_id == chat_id)
                 )
             ).scalar_one_or_none()
+            thread_id = message.message_thread_id if message.is_topic_message else None
             if exists is not None:
-                await message.answer("✅ Этот чат уже получает письма от этого ящика.")
-                return
-            session.add(Route(mailbox_id=mid, chat_id=chat_id, label=message.chat.title or str(chat_id)))
+                exists.message_thread_id = thread_id
+            else:
+                session.add(Route(mailbox_id=mid, chat_id=chat_id, message_thread_id=thread_id, label=message.chat.title or str(chat_id)))
             await session.commit()
         await message.answer(f"✅ Чат подключён к ящику #{mid} — новые письма будут приходить сюда.")
     elif sub == "list":
@@ -461,7 +462,7 @@ async def cmd_route(message: Message) -> None:
             lines = []
             for mb in mbs:
                 routes = (await session.execute(select(Route).where(Route.mailbox_id == mb.id))).scalars().all()
-                dests = ", ".join(str(r.chat_id) for r in routes) or "—"
+                dests = ", ".join((str(r.chat_id) + (f" / топик {r.message_thread_id}" if r.message_thread_id else "")) for r in routes) or "—"
                 lines.append(f"#{mb.id} {html.escape(mb.name)} → {dests}")
             await message.answer("📡 Маршруты:\n" + "\n".join(lines))
     else:

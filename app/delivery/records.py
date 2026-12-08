@@ -75,6 +75,7 @@ async def record_delivery(
     body: str,
     raw: bytes,
     chat_id: int,
+    folder: str | None = None,
 ) -> int | None:
     """Store one delivered message. Returns the record id, or None on skip/fail."""
     s = get_settings()
@@ -101,6 +102,7 @@ async def record_delivery(
                 tg_id=tg_id,
                 message_id=message_id or "no-id",
                 uid=uid,
+                folder=folder,
                 subject=subject[:512],
                 from_addr=from_addr[:512],
                 to_addr=to_addr[:512],
@@ -197,13 +199,15 @@ async def read_eml_fallback(rec: DeliveryRecord) -> bytes | None:
         if row is None:
             return None
         acc = imap_mgr.ImapAccount.from_row(row)
+        if rec.folder is not None:
+            acc.folder = rec.folder
 
     try:
         data = await asyncio.to_thread(imap_mgr.fetch_raw_by_uid, acc, int(rec.uid))
     except imap_mgr.ImapAuthError as e:
         log.warning("raw fetch fallback: IMAP auth failed mb=%s uid=%s: %s", rec.mailbox_id, rec.uid, str(e)[:120])
         return None
-    except imap_mgr.ImapConnError as e:
+    except (imap_mgr.ImapConnError, imap_mgr.ImapFolderError) as e:
         log.warning("raw fetch fallback: IMAP connection failed mb=%s uid=%s: %s", rec.mailbox_id, rec.uid, str(e)[:120])
         return None
     if not data:

@@ -166,7 +166,7 @@ def _strip_tags_for_plain(s: str) -> str:
     return s.strip()
 
 
-async def _send_text_safe(bot: Bot, chat_id: int, text: str, reply_markup: object = None) -> None:
+async def _send_text_safe(bot: Bot, chat_id: int, text: str, reply_markup: object = None, *, message_thread_id: int | None = None) -> None:
     """Send with HTML parse-mode.
 
     Pipeline:
@@ -183,6 +183,8 @@ async def _send_text_safe(bot: Bot, chat_id: int, text: str, reply_markup: objec
     kwargs: dict[str, object] = {"disable_web_page_preview": True}
     if reply_markup is not None:
         kwargs["reply_markup"] = reply_markup
+    if message_thread_id is not None:
+        kwargs["message_thread_id"] = message_thread_id
     html = _tg_escape_html(text)
     try:
         await bot.send_message(
@@ -200,27 +202,27 @@ async def _send_text_safe(bot: Bot, chat_id: int, text: str, reply_markup: objec
         log.exception("could not send text at all (chat=%s): %s", chat_id, exc)
 
 
-async def _send_file(bot: Bot, chat_id: int, filename: str, payload: bytes) -> None:
+async def _send_file(bot: Bot, chat_id: int, filename: str, payload: bytes, *, message_thread_id: int | None = None) -> None:
     await bot.send_document(
-        chat_id, document=BufferedInputFile(payload, filename=filename)
+        chat_id, document=BufferedInputFile(payload, filename=filename), message_thread_id=message_thread_id
     )
 
 
 def _build_delivery(bot: Bot):
     from app.delivery import deliver_message
 
-    async def callback(mailbox_id: int, uid: int, raw: bytes, oversize: bool, msg_size: int) -> bool:
+    async def callback(mailbox_id: int, uid: int, raw: bytes, oversize: bool, msg_size: int, *, folder: str | None = None) -> bool:
         """Returns True when the message is settled (watermark may advance)."""
-        async def text_sender(chat_id: int, text: str, reply_markup: object = None) -> None:
-            await _send_text_safe(bot, chat_id, text, reply_markup)
+        async def text_sender(chat_id: int, text: str, reply_markup: object = None, *, message_thread_id: int | None = None) -> None:
+            await _send_text_safe(bot, chat_id, text, reply_markup, message_thread_id=message_thread_id)
 
-        async def file_sender(chat_id: int, filename: str, payload: bytes) -> None:
-            await _send_file(bot, chat_id, filename, payload)
+        async def file_sender(chat_id: int, filename: str, payload: bytes, *, message_thread_id: int | None = None) -> None:
+            await _send_file(bot, chat_id, filename, payload, message_thread_id=message_thread_id)
 
         report = await deliver_message(
             mailbox_id, uid, raw,
             text_sender=text_sender, file_sender=file_sender,
-            oversize=oversize, msg_size=msg_size,
+            oversize=oversize, msg_size=msg_size, folder=folder,
         )
         settled = (
             report.duplicate                     # already known
@@ -273,7 +275,7 @@ def create_app():
                 async with get_session_factory()() as session:
                     active = (
                         await session.execute(
-                            select(Mailbox.id).where(Mailbox.status == "active")
+                            select(Mailbox.id).where(Mailbox.status.in_(("active", "error")))
                         )
                     ).scalars().all()
                 for mid in active:

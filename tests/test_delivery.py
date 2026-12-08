@@ -133,3 +133,63 @@ def test_dedup_same_message_id(env) -> None:
     assert r1.duplicate is False
     assert r2.duplicate is True
     assert r2.delivered == 0
+
+
+def test_topic_delivery_text_files_and_oversize(env) -> None:
+    from email.message import EmailMessage
+    from app.db.models import Route
+    from sqlalchemy import select
+
+    async def run():
+        mid = await _make(2099, -1002099)
+        async with session_scope() as s:
+            route = await s.scalar(select(Route).where(Route.mailbox_id == mid))
+            route.message_thread_id = 42
+        calls = []
+
+        async def text_sender(chat, text, reply_markup=None, *, message_thread_id=None):
+            calls.append(("text", chat, message_thread_id))
+
+        async def file_sender(chat, name, payload, *, message_thread_id=None):
+            calls.append(("file", chat, message_thread_id))
+
+        mail = EmailMessage()
+        mail["Subject"] = "Topic attachment"
+        mail["Message-ID"] = "<topic-2099>"
+        mail.set_content("Hello topic")
+        mail.add_attachment(b"data", maintype="application", subtype="octet-stream", filename="test.bin")
+        rep = await deliver_message(mid, 1, mail.as_bytes(), text_sender=text_sender, file_sender=file_sender)
+        assert rep.delivered == 1
+        assert {kind for kind, _, _ in calls} == {"text", "file"}
+        assert all(chat == -1002099 and thread == 42 for _, chat, thread in calls)
+        calls.clear()
+        await deliver_message(mid, 2, PLAIN_MAIL, oversize=True, text_sender=text_sender, file_sender=file_sender)
+        assert calls == [("text", -1002099, 42)]
+
+    run_async(run())
+
+
+def test_telegram_senders_preserve_topic_on_plain_fallback(env):
+    from app.main import _send_file, _send_text_safe
+
+    class Bot:
+        def __init__(self):
+            self.texts = []
+            self.files = []
+
+        async def send_message(self, chat, text, **kwargs):
+            self.texts.append((chat, kwargs))
+            if len(self.texts) == 1:
+                raise RuntimeError("parse failed")
+
+        async def send_document(self, chat, **kwargs):
+            self.files.append((chat, kwargs))
+
+    async def run():
+        bot = Bot()
+        await _send_text_safe(bot, -1002099, "Hello", message_thread_id=42)
+        await _send_file(bot, -1002099, "test.bin", b"data", message_thread_id=42)
+        assert len(bot.texts) == 2
+        assert all(kwargs["message_thread_id"] == 42 for _, kwargs in bot.texts + bot.files)
+
+    run_async(run())

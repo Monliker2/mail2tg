@@ -81,6 +81,7 @@ def _load(mailbox_id: int):
         if row is None:
             return None
         return {
+            "folders": [(f.id, f.name, f.enabled, f.last_seen_uid) for f in row.folders],
             "id": row.id,
             "status": row.status,
             "last_seen_uid": row.last_seen_uid,
@@ -93,23 +94,43 @@ def _load(mailbox_id: int):
         }
 
 
-def poll_once(mailbox_id: int) -> tuple[str, int, list] | None:
+def _set_folder_error(mailbox_id: int, folder_id: int, error: str | None) -> None:
+    """Persist folder health and log transitions, rather than every poll."""
+    from app.db.models import MailboxFolder
+
+    with _factory()() as session:
+        folder = session.get(MailboxFolder, folder_id)
+        if folder is None or folder.mailbox_id != mailbox_id:
+            return
+        error = error[:1000] if error else None
+        if folder.last_error == error:
+            return
+        folder.last_error = error
+        session.commit()
+        if error:
+            log.warning("mailbox %s folder %r unavailable: %s", mailbox_id, folder.name, error)
+        else:
+            log.info("mailbox %s folder %r recovered", mailbox_id, folder.name)
+
+
+def poll_once(mailbox_id: int) -> tuple[str, int | dict[int, int], list] | None:
     """Load account + fetch new messages (size-guarded FetchItems).
 
     Returns (status, high_uid, items) where items are
-    ``app.imap.manager.FetchItem`` objects.  ``high_uid`` is the HIGHEST UID
-    in the batch when items is non-empty.  None if the mailbox row is gone.
+    ``app.imap.manager.FetchItem`` objects. ``high_uid`` is a per-folder
+    cursor mapping for configured folders, or a single UID for legacy
+    mailboxes. None if the mailbox row is gone.
     """
     data = _load(mailbox_id)
     if data is None:
         return None
     status = data["status"]
     since = int(data["last_seen_uid"] or 0)
-    if status != "active":
+    if status not in ("active", "error"):
         return status, since, []
 
     from app.crypto import decrypt_secret
-    from app.imap.manager import ImapAccount, fetch_new_messages
+    from app.imap.manager import ImapAccount, ImapFolderError, fetch_new_messages
 
     try:
         pw = decrypt_secret(data["pass_encrypted"])
@@ -128,6 +149,26 @@ def poll_once(mailbox_id: int) -> tuple[str, int, list] | None:
         password=pw,
     )
 
+    if data.get("folders"):
+        from dataclasses import replace
+
+        watermarks = {}
+        messages = []
+        for fid, name, enabled, last_uid in data["folders"]:
+            if not enabled:
+                continue
+            try:
+                items = fetch_new_messages(replace(account, folder=name), last_uid)
+            except ImapFolderError as exc:
+                _set_folder_error(mailbox_id, fid, str(exc))
+                continue
+            _set_folder_error(mailbox_id, fid, None)
+            for item in items:
+                item.folder = name
+            messages.extend(items)
+            watermarks[fid] = max((m.uid for m in items), default=last_uid)
+        return "active", watermarks, messages
+
     messages = fetch_new_messages(account, since)
     if messages:
         hi = max(m.uid for m in messages)
@@ -135,16 +176,26 @@ def poll_once(mailbox_id: int) -> tuple[str, int, list] | None:
     return "active", since, []
 
 
-def mark_delivered(mailbox_id: int, uid: int) -> None:
+def mark_delivered(mailbox_id: int, uid: int | dict[int, int]) -> None:
     from app.db.models import Mailbox
 
     F = _factory()
     with F() as s:
         now = dt.datetime.now(dt.UTC)
+        values = dict(last_check=now, status="active", last_error=None)
+        if isinstance(uid, dict):
+            from app.db.models import MailboxFolder
+            for fid, last_uid in uid.items():
+                s.execute(update(MailboxFolder).where(
+                    MailboxFolder.id == fid, MailboxFolder.mailbox_id == mailbox_id,
+                    MailboxFolder.enabled.is_(True),
+                ).values(last_seen_uid=last_uid))
+        else:
+            values["last_seen_uid"] = uid
         s.execute(
             update(Mailbox)
             .where(Mailbox.id == mailbox_id)
-            .values(last_seen_uid=uid, last_check=now, status="active", last_error=None)
+            .values(**values)
         )
         s.commit()
 

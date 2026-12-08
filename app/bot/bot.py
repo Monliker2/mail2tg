@@ -65,21 +65,9 @@ def build_start_router() -> Router:
 
     @r.message(CommandStart())
     async def cmd_start(message: Message) -> None:
-        from app.bot.ui import reply_menu_kb
+        from app.bot.handlers import cmd_help
 
-        s = get_settings()
-        is_admin = str(message.from_user.id) in s.admin_tg_id_set
-        text = (
-            "📧 **mail2tg** — пересылка входящих IMAP-писем в Telegram.\n\n"
-            "Подключи ящик — и новые письма приходят прямо в чат.\n"
-            "Вложения до 50 МБ приходят файлом, письмо больше — уведомление.\n\n"
-            "✉️ **Ответ на письмо:** свайпни моё письмо влево (reply) — напиши текст, "
-            "и я отправлю его на почту с твоего ящика (нужен SMTP — см. «Как пользоваться»).\n\n"
-            "Всё управление — кнопками внизу (меню закреплено)."
-        )
-        if is_admin:
-            text += "\n\n🔧 У тебя права администратора."
-        await message.answer(text, parse_mode="Markdown", reply_markup=reply_menu_kb())
+        await cmd_help(message)
 
     return r
 

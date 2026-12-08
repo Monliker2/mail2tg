@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from functools import partial
 
 from app.config import get_settings
 from app.delivery.ledger import ledger_exists, record_ledger
@@ -55,6 +56,7 @@ async def deliver_message(
     file_sender: FileSenderFn,
     oversize: bool = False,
     msg_size: int = 0,
+    folder: str | None = None,
 ) -> DeliveryReport:
     settings = get_settings()
     report = DeliveryReport()
@@ -96,24 +98,25 @@ async def deliver_message(
         log.info("duplicate skipped mb=%s mid=%s", mailbox_id, mid[:48])
         return report
 
-    chat_ids = _route_chat_ids(mailbox_id)
+    routes = _route_targets(mailbox_id)
+    chat_ids = [chat_id for chat_id, _ in routes]
     if not chat_ids:
         log.warning("mailbox %s has no routes; nothing to deliver", mailbox_id)
         report.errors.append("нет подключённых чатов (routes)")
         return report
 
     # ---- 4. archive FIRST (best-effort) → record id powers inline-reply tagging ----
-    rid = await _record_if_enabled(mailbox_id, uid, fmt, raw, chat_ids[0] if chat_ids else 0)
+    rid = await _record_if_enabled(mailbox_id, uid, fmt, raw, chat_ids[0] if chat_ids else 0, folder=folder)
 
     # ---- 5. deliver to each chat ----
     failures = 0
-    for chat_id in chat_ids:
+    for chat_id, thread_id in routes:
         try:
             await _deliver_one(
                 chat_id=chat_id,
                 fmt=fmt,
-                text_sender=text_sender,
-                file_sender=file_sender,
+                text_sender=partial(text_sender, message_thread_id=thread_id) if thread_id is not None else text_sender,
+                file_sender=partial(file_sender, message_thread_id=thread_id) if thread_id is not None else file_sender,
                 settings=settings,
                 record_id=rid,
             )
@@ -150,7 +153,7 @@ async def deliver_message(
 # ---------------------------------------------------------------------------
 
 async def _record_if_enabled(
-    mailbox_id: int, uid: int, fmt, raw: bytes, chat_id: int
+    mailbox_id: int, uid: int, fmt, raw: bytes, chat_id: int, *, folder: str | None = None
 ) -> int | None:
     """Archive the raw .eml + metadata. Never raises (best-effort).
 
@@ -177,6 +180,7 @@ async def _record_if_enabled(
             tg_id=owner,
             message_id=mid,
             uid=uid,
+            folder=folder,
             subject=fmt.subject,
             from_addr=fmt.from_addr,
             to_addr=fmt.to_addrs,
@@ -191,7 +195,7 @@ async def _record_if_enabled(
         return None
 
 
-def _route_chat_ids(mailbox_id: int) -> list[int]:
+def _route_targets(mailbox_id: int) -> list[tuple[int, int | None]]:
     from sqlalchemy import select
 
     from app.db.models import Route
@@ -200,17 +204,18 @@ def _route_chat_ids(mailbox_id: int) -> list[int]:
     F = _factory()
     with F() as s:
         return [
-            row[0]
-            for row in s.execute(select(Route.chat_id).where(Route.mailbox_id == mailbox_id))
+            (row[0], row[1])
+            for row in s.execute(select(Route.chat_id, Route.message_thread_id).where(Route.mailbox_id == mailbox_id))
         ]
 
 
 async def _fanout_text(mailbox_id: int, text: str, text_sender: SenderFn) -> None:
-    for chat_id in _route_chat_ids(mailbox_id):
+    for chat_id, thread_id in _route_targets(mailbox_id):
         import contextlib
 
         with contextlib.suppress(Exception):
-            await text_sender(chat_id, text)
+            kwargs = {"message_thread_id": thread_id} if thread_id is not None else {}
+            await text_sender(chat_id, text, **kwargs)
 
 
 def _combine_messages(parts: list[str], limit: int) -> list[str]:

@@ -129,6 +129,19 @@ async def _mailbox_card(message: Message, mid: int, owner_tg: int) -> None:
         )
         last_err = mb.last_error
         last_uid = mb.last_seen_uid
+        from app.db.models import MailboxFolder
+        selected = (await session.scalars(select(MailboxFolder).where(
+            MailboxFolder.mailbox_id == mid, MailboxFolder.enabled.is_(True)
+        ).order_by(MailboxFolder.name))).all()
+        configured = await session.scalar(select(MailboxFolder.id).where(
+            MailboxFolder.mailbox_id == mid).limit(1))
+        folder_line = (
+            "папки: " + (html.escape(", ".join(f.name for f in selected)[:1200]) or "все отключены")
+            if configured is not None else f"папка: {html.escape(mb.folder)} · UID: {last_uid}"
+        )
+        unavailable = [f.name for f in selected if f.last_error]
+        if unavailable:
+            folder_line += "\n⚠️ Недоступные папки: " + html.escape(", ".join(unavailable)[:500])
 
     icon = _icon(status)
     await message.answer(
@@ -136,7 +149,7 @@ async def _mailbox_card(message: Message, mid: int, owner_tg: int) -> None:
         f"статус: <b>{status}</b>\n"
         f"{imap_line}\n"
         f"{smtp_line}\n"
-        f"отметка UID (старые письма не пересылаю): {last_uid}"
+        f"{folder_line}"
         + (f"\n\n⚠️ {html.escape(str(last_err)[:200])}" if last_err else ""),
         parse_mode="HTML",
         reply_markup=mailbox_card_kb(mid, status=status, has_smtp=has_smtp),
@@ -216,6 +229,7 @@ async def routes_screen(message: Message, owner_tg: int | None = None) -> None:
                     "mailbox_name": mb.name if mb is not None else "?",
                     "status": mb.status if mb is not None else "stopped",
                     "chat_id": r.chat_id,
+                    "message_thread_id": r.message_thread_id,
                     "route_label": (r.label or "").strip(),
                 }
             )
@@ -257,7 +271,7 @@ async def routes_screen(message: Message, owner_tg: int | None = None) -> None:
         "📡 Куда уходят письма\n"
         "Клик по маршруту — спросит удалить.\n"
         "Кнопка «＋ Этот чат» — подключить текущий чат к ящику.",
-        reply_markup=routes_kb(items, chat_id=message.chat.id),
+        reply_markup=routes_kb(items, chat_id=message.chat.id, message_thread_id=message.message_thread_id if message.is_topic_message else None),
     )
 
 
@@ -319,13 +333,14 @@ async def cb_rt_addchat(query: CallbackQuery) -> None:
             await query.answer("ящик не найден (или не твой)")
             return
         exists = await session.scalar(
-            select(Route.id).where(Route.mailbox_id == mid, Route.chat_id == chat_id)
+            select(Route).where(Route.mailbox_id == mid, Route.chat_id == chat_id)
         )
+        thread_id = query.message.message_thread_id if query.message.is_topic_message else None
         if exists is not None:
-            await query.answer("этот чат уже подключён")
-            return
-        label = query.message.chat.title or str(chat_id)
-        session.add(Route(mailbox_id=mid, chat_id=chat_id, label=label))
+            exists.message_thread_id = thread_id
+        else:
+            label = query.message.chat.title or str(chat_id)
+            session.add(Route(mailbox_id=mid, chat_id=chat_id, message_thread_id=thread_id, label=label))
         await session.commit()
     await query.answer(f"чат подключён к ящику #{mid}")
     msg = _qmessage(query)
@@ -483,6 +498,8 @@ def build_menu_router() -> Router:
     from aiogram.filters import StateFilter
 
     r = Router(name="mail2tg-menu")
+    from app.bot.folders import build_folders_router
+    r.include_router(build_folders_router())
 
     # reply-keyboard строки (точное совпадение; ТОЛЬКО вне FSM)
     r.message(StateFilter(None), lambda m: m.text and m.text.strip() in _ALIASES)(on_menu_text)

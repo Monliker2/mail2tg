@@ -13,14 +13,14 @@ from collections.abc import Awaitable, Callable
 
 from app.config import get_settings
 from app.imap._syncdb import mark_delivered, mark_error, poll_once
-from app.imap.manager import ImapAuthError, ImapConnError
+from app.imap.manager import ImapAuthError, ImapConnError, ImapFolderError
 
 log = logging.getLogger(__name__)
 
-# delivery(mailbox_id, uid, raw_bytes, oversize, msg_size) -> bool
+# delivery(mailbox_id, uid, raw_bytes, oversize, msg_size, *, folder=None) -> bool
 #   True  → message is settled (delivered / skipped / gave up) → watermark may advance
 #   False → still retrying → worker must HOLD the watermark for the next cycle
-DeliveryCallback = Callable[[int, int, bytes, bool, int], Awaitable[bool]]
+DeliveryCallback = Callable[..., Awaitable[bool]]
 
 
 class MailboxWorker:
@@ -100,7 +100,8 @@ class MailboxWorker:
                 for it in messages:
                     try:
                         settled = await self.delivery(
-                            self.mailbox_id, it.uid, it.raw, it.oversize, it.size
+                            self.mailbox_id, it.uid, it.raw, it.oversize, it.size,
+                            **({"folder": it.folder} if getattr(it, "folder", None) else {}),
                         )
                     except Exception:
                         log.exception(
@@ -115,10 +116,11 @@ class MailboxWorker:
                 self.delivered += settled_cnt
                 # Only advance the UID watermark after the whole batch
                 # processed, so undeliverable mails get retried next cycle.
-                if messages and all_ok:
+                if all_ok:
                     await loop.run_in_executor(
                         None, mark_delivered, self.mailbox_id, high_uid
                     )
+                self.last_error = None
                 self.cycles += 1
                 backoff = 5 if all_ok else min(backoff * 2, 300)
             except ImapAuthError as e:
@@ -129,7 +131,7 @@ class MailboxWorker:
                 await loop.run_in_executor(None, mark_error, self.mailbox_id, str(e))
                 await self._sleep(600)  # bad creds won't fix themselves
                 continue
-            except ImapConnError as e:
+            except (ImapConnError, ImapFolderError) as e:
                 log.warning("mailbox %s: conn error: %s", self.mailbox_id, e)
                 self.state = "error"
                 self.errors += 1
