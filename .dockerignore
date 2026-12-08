@@ -14,4 +14,3 @@ docker-compose.yml
 DEPLOY.md
 PLAN.md
 README.md
-pytest.ini
