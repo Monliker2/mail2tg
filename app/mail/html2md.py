@@ -484,3 +484,92 @@ def _dedupe_lines(md: str) -> str:
             continue
         out.append(ln)
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+
+
+def expandable_blocks(html: str):
+    """Walk layout tables in document order without cell caps or deduplication."""
+    from app.mail.telegram import Block, Run
+
+    if not re.search(r"<details\b", html, re.I):
+        return []
+    soup = BeautifulSoup(_strip_mso(html), "html.parser")
+    for tag in soup.find_all(list(_STRIP)):
+        tag.decompose()
+    root = soup.body or soup
+    if not root.find("details"):
+        return []
+    blocks = []
+    runs = []
+
+    def boundary():
+        if runs and not runs[-1].text.endswith("\n"):
+            runs.append(Run("\n"))
+
+    def finish(summary=None):
+        while runs and not runs[-1].text.strip():
+            runs.pop()
+        if runs or summary:
+            blocks.append(Block(runs.copy(), summary))
+        runs.clear()
+
+    def visit(node, nested=False, depth=0, style="", url=""):
+        if isinstance(node, Comment):
+            return
+        if isinstance(node, NavigableString):
+            value = re.sub(r"\s+", " ", str(node))
+            if not runs or runs[-1].text.endswith((" ", "\n")):
+                value = value.lstrip()
+            if value:
+                runs.append(Run(value, style, url))
+            return
+        name = node.name
+        if name == "details":
+            summary = node.find("summary", recursive=False)
+            title = " ".join(summary.stripped_strings) if summary else ""
+            if nested:
+                boundary()
+                runs.append(Run("  " * depth + "• " + (title or "Подробности"), "b"))
+                boundary()
+            else:
+                finish()
+            for child in node.children:
+                if child is not summary:
+                    visit(child, True, depth + 1)
+            if nested:
+                boundary()
+            else:
+                finish(title)
+            return
+        if name == "br":
+            boundary()
+            return
+        if name in ("td", "th") and runs and not runs[-1].text.endswith("\n"):
+            runs.append(Run(" │ "))
+        line = name in _BLOCKISH - {"span"} or name == "tr"
+        if line:
+            boundary()
+        if name in ("ol", "ul"):
+            for i, item in enumerate(node.find_all("li", recursive=False), 1):
+                prefix = f"{i}. " if name == "ol" else "• "
+                runs.append(Run("  " * max(0, depth - 1) + prefix))
+                for child in item.children:
+                    visit(child, nested, depth + 1)
+                boundary()
+            return
+        if name == "a":
+            url = node.get("href", "").strip()
+        if name in ("strong", "b", "th", "h1", "h2", "h3"):
+            style = "b"
+        elif name in ("em", "i"):
+            style = "i"
+        if name == "pre":
+            runs.append(Run(node.get_text(), "" if nested else "pre"))
+        else:
+            for child in node.children:
+                visit(child, nested, depth, style, url)
+        if line:
+            boundary()
+
+    visit(root)
+    finish()
+    return blocks if any(b.summary is not None for b in blocks) else []

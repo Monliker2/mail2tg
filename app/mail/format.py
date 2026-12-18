@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from email.header import decode_header, make_header
 from email.message import Message
 
-import html2text
+from app.mail.telegram import Block
 
 log = logging.getLogger(__name__)
 
@@ -54,6 +54,9 @@ class FormattedMessage:
     raw_eml: bytes = b""
     message_id: str = ""
     forwarding: str = ""  # "a → b → c" path when the mail was bounced/forwarded
+
+    body_is_html: bool = False
+    blocks: list[Block] = field(default_factory=list)
 
     def split_body(self, limit: int = TG_MESSAGE_LIMIT) -> list[str]:
         return split_into_chunks(self.body, limit)
@@ -339,21 +342,41 @@ def format_email(raw: bytes, *, chunk_limit: int = TG_MESSAGE_LIMIT) -> Formatte
 
     text_body = ""
     html_body = ""
-    if msg.is_multipart():
-        # Prefer newest-looking text body: first text/plain then first text/html.
-        leaves = list(_iter_leaves(msg))
-        for leaf in leaves:
-            if leaf.get_content_type() == "text/plain" and not text_body:
-                text_body, _ = _to_text_or_md(leaf)
-        for leaf in leaves:
-            if leaf.get_content_type() == "text/html" and not html_body:
-                _, html_body = _to_text_or_md(leaf)
-                # Also grab markdown if we don't have text
-                if not text_body:
-                    t, _ = _to_text_or_md(leaf)
-                    text_body = t
-    else:
-        text_body, html_body = _to_text_or_md(msg)
+    from app.mail.html2md import expandable_blocks
+
+    blocks = []
+    html_part = None
+
+    def body_parts(part):
+        if part.get_content_disposition() == "attachment" or part.get_filename():
+            return
+        if part.get_content_maintype() == "message":
+            return
+        if part.is_multipart():
+            for child in part.get_payload():
+                yield from body_parts(child)
+        else:
+            yield part
+
+    for leaf in body_parts(msg):
+        if leaf.get_content_type() == "text/plain" and not text_body:
+            text_body, _ = _to_text_or_md(leaf)
+        elif leaf.get_content_type() == "text/html":
+            candidate = _detect_and_decode(_decode_part(leaf)[0], leaf)
+            try:
+                blocks = expandable_blocks(candidate)
+            except Exception:
+                log.warning("Cannot render details, using standard body", exc_info=True)
+            if blocks:
+                html_body = candidate
+                text_body = "\n\n".join(block.plain() for block in blocks)
+                break
+            if not html_body:
+                html_body = candidate
+                html_part = leaf
+    body_is_html = bool(blocks or (not text_body and html_part is not None))
+    if not text_body and html_part is not None:
+        text_body, _ = _to_text_or_md(html_part)
 
     attachments = _extract_attachments(msg)
     total = sum(a.size for a in attachments) + len(raw)
@@ -367,6 +390,8 @@ def format_email(raw: bytes, *, chunk_limit: int = TG_MESSAGE_LIMIT) -> Formatte
         to_addrs=to_addrs,
         date_display=date_display,
         body=text_body.strip(),
+        blocks=blocks,
+        body_is_html=body_is_html,
         html_body=html_body,
         attachments=attachments,
         total_size=total,

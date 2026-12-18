@@ -218,33 +218,6 @@ async def _fanout_text(mailbox_id: int, text: str, text_sender: SenderFn) -> Non
             await text_sender(chat_id, text, **kwargs)
 
 
-def _combine_messages(parts: list[str], limit: int) -> list[str]:
-    """Join small parts (header + body chunks + notes) into as few
-    messages as possible, breaking on newlines, capped at *limit*."""
-    out: list[str] = []
-    buf = ""
-    for part in parts:
-        candidate = buf + ("\n\n" if buf else "") + part
-        if len(candidate) <= limit:
-            buf = candidate
-            continue
-        if buf:
-            out.append(buf)
-            buf = ""
-        # oversized single part → hard-split
-        while len(part) > limit:
-            cut = part[:limit]
-            nl = cut.rfind("\n")
-            if nl > limit // 2:
-                cut = part[:nl]
-            out.append(cut)
-            part = part[len(cut):].lstrip("\n")
-        buf = part
-    if buf:
-        out.append(buf)
-    return [c for c in out if c]
-
-
 def _mail_action_kb(record_id: int):
     """Inline «Исходник» button for one delivered email.
 
@@ -289,7 +262,9 @@ async def _deliver_one(
     kb = _mail_action_kb(record_id) if record_id is not None else None
 
     # ---- header + body in as few messages as possible (ideally one) ----
-    header_lines = [f"📩 **{fmt.subject}**"]
+    from app.mail.telegram import Block, Run, markdown_runs, paginate
+
+    header_lines = []
     if fmt.from_addr:
         header_lines.append(f"от: {fmt.from_addr}")
     if fmt.forwarding:
@@ -300,20 +275,14 @@ async def _deliver_one(
         # hidden-from-eye-but-not-from-text record tag: quoting THIS message
         # lets the inline-reply router find the email (see app/bot/inline_reply.py)
         header_lines.append(f"\u200dmail2tg:{record_id}")
-    header = "\n".join(header_lines)
+    header = [Run("📩 "), Run(fmt.subject, "b")]
+    header.extend(Run("\n" + line) for line in header_lines)
 
     body = (fmt.body or "").strip()
     if not body:
         body = "(письмо без текста" + (", см. кнопки/вложение" if fmt.html_body else "") + ")"
-    # Split on paragraph/line boundaries — a hard slice at `limit` can cut a
-    # code fence or a [label](url) link mid-token and break its formatting.
-    from app.mail.format import split_into_chunks
-    body_parts = split_into_chunks(body, limit) if len(body) > limit else [body]
-
-    # header sticks to the FIRST body chunk — never its own message
-    first = header + "\n\n" + body_parts[0]
-    parts = [first]
-    parts.extend(body_parts[1:])
+    parts = [Block(header)]
+    parts.extend(fmt.blocks or [Block(markdown_runs(body) if fmt.body_is_html else [Run(body)])])
 
     # ---- attachments first (files + summary line built after) ----
     notes: list[str] = []
@@ -342,8 +311,8 @@ async def _deliver_one(
         notes.append(f"📎 вложений: {len(attachments)} (отправлено {ok}{suffix})")
 
     if notes:
-        parts.append("\n".join(notes))
-    combined = _combine_messages(parts, limit)
+        parts.append(Block(markdown_runs("\n".join(notes))))
+    combined = paginate(parts, limit)
     for i, m in enumerate(combined):
         await _send_text_maybe_kb(text_sender, chat_id, m, kb if i == 0 else None)
 
